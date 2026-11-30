@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [1.5.29] - 2026-11-30
+
+Improve usage accuracy, tray widget behavior, and release verification. See [PR #155](https://github.com/juliantanx/aiusage/pull/155) for the 14 fixes.
+
+### Fixed
+
+- Repeated Codex usage events and zero-token context notifications no longer count as requests. Historical duplicates are removed when the original rollout logs are available. Hermes reasoning tokens now count once, including in previously imported local records.
+- Gemini CLI usage is imported from session logs and repeated message updates count once. The Zed importer reads Zstandard-compressed threads and uses cumulative usage when present.
+- Windows session IDs use the log filename, generic log sessions receive distinct IDs, and Claude Code working directories can be recovered from later lines in a log.
+- The tray widget uses the selected date range after refreshing or saving settings. Closing the panel keeps it available from the tray, and launching the widget again opens the existing panel. The widget asks before installing the CLI globally.
+- The site can load its fonts, GitHub statistics, and avatar previews under its content security policy.
+
+### Changed
+
+- Import and file sync batch database writes and reuse prepared statements. Dashboard date filters use SQLite indexes for records and tool calls.
+- CI checks types across the workspace, tests native code on Windows and macOS, and includes Node.js 20 in native test coverage. Release workflows require passing tests before publishing.
+
+---
+
 ## [1.5.28] - 2026-11-04
 
 Improve the widget's USD/CNY exchange-rate availability. This release includes [#154](https://github.com/juliantanx/aiusage/pull/154) by [@cahthuranag](https://github.com/cahthuranag).
@@ -656,6 +675,7 @@ Fix multi-device sync correctness across GitHub, S3/R2, and Cloud.
 
 ---
 
+[1.5.29]: https://github.com/juliantanx/aiusage/compare/v1.5.28...v1.5.29
 [1.5.28]: https://github.com/juliantanx/aiusage/compare/v1.5.27...v1.5.28
 [1.5.27]: https://github.com/juliantanx/aiusage/compare/v1.5.26...v1.5.27
 [1.5.26]: https://github.com/juliantanx/aiusage/compare/v1.5.25...v1.5.26

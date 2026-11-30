@@ -9,6 +9,25 @@
 
 ---
 
+## [1.5.29] - 2026-11-30
+
+本版本改进用量统计、托盘组件和发布验证，共包含 14 项修复。详见 [PR #155](https://github.com/juliantanx/aiusage/pull/155)。
+
+### 修复
+
+- Codex 重复用量事件和零 token 的上下文通知不再计为请求。原始会话日志仍在时，会清理历史重复记录。Hermes 推理 token 只统计一次，已有本地记录也会修正。
+- Gemini CLI 会话日志现在可以导入，同一消息的重复更新只统计一次。Zed 支持读取 Zstandard 压缩的会话，并优先使用累计用量。
+- Windows 会话 ID 使用日志文件名，通用日志按会话分别归组。Claude Code 可以从日志后续行补齐工作目录。
+- 托盘组件在刷新和保存设置后使用所选日期范围。关闭面板后仍可从托盘打开，再次启动会唤起已有面板。全局安装 CLI 前会询问用户。
+- 站点的内容安全策略允许加载字体、GitHub 统计数据和头像预览。
+
+### 变更
+
+- 导入和文件同步采用批量写入并复用 SQL 语句。看板的记录和工具调用日期筛选可使用 SQLite 索引。
+- CI 检查所有工作区包的类型，在 Windows 和 macOS 上运行原生测试，并将 Node.js 20 纳入原生测试范围。发布前必须通过测试。
+
+---
+
 ## [1.5.28] - 2026-11-04
 
 本版本提高小组件 USD/CNY 汇率获取的可用性，包含 [@cahthuranag](https://github.com/cahthuranag) 贡献的 [#154](https://github.com/juliantanx/aiusage/pull/154)。
@@ -652,6 +671,7 @@
 
 ---
 
+[1.5.29]: https://github.com/juliantanx/aiusage/compare/v1.5.28...v1.5.29
 [1.5.28]: https://github.com/juliantanx/aiusage/compare/v1.5.27...v1.5.28
 [1.5.27]: https://github.com/juliantanx/aiusage/compare/v1.5.26...v1.5.27
 [1.5.26]: https://github.com/juliantanx/aiusage/compare/v1.5.25...v1.5.26
