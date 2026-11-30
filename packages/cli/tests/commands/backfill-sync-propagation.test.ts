@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import Database from 'better-sqlite3'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { appendFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { initializeDatabase } from '../../src/db/index.js'
 import { insertRecord, getUnsyncedRecords } from '../../src/db/records.js'
 import { backfillCwd, backfillHermesSourceFiles } from '../../src/commands/parse.js'
@@ -59,7 +59,7 @@ describe('backfill sync propagation (issue #12)', () => {
     rmSync(testDir, { recursive: true, force: true })
   })
 
-  it('backfillCwd sets cwd AND re-marks the record as unsynced', () => {
+  it('backfillCwd sets cwd AND re-marks the record as unsynced', async () => {
     const codexFile = join(testDir, 'rollout-test.jsonl')
     writeFileSync(codexFile, JSON.stringify({
       type: 'session_meta',
@@ -71,7 +71,7 @@ describe('backfill sync propagation (issue #12)', () => {
     // Already synced → not in the unsynced set before the backfill.
     expect(getUnsyncedRecords(db).map(r => r.id)).not.toContain('rec-1')
 
-    backfillCwd(db)
+    await backfillCwd(db)
 
     const row = db.prepare('SELECT cwd, updated_at, synced_at FROM records WHERE id = ?').get('rec-1') as {
       cwd: string; updated_at: number; synced_at: number
@@ -100,6 +100,19 @@ describe('backfill sync propagation (issue #12)', () => {
     }
     expect(row.source_file).toBe(`${dbPath}:session:sess-1`)
     expect(row.updated_at).toBeGreaterThan(row.synced_at)
+    expect(getUnsyncedRecords(db).map(r => r.id)).toContain('rec-1')
+  })
+
+  it('checks an unresolved Claude Code file again when it grows', async () => {
+    const sourceFile = join(testDir, 'claude.jsonl')
+    writeFileSync(sourceFile, JSON.stringify({ type: 'mode', detail: 'x'.repeat(3000) }) + '\n')
+    insertRecord(db, makeSyncedRecord({ tool: 'claude-code', sourceFile }))
+    await backfillCwd(db)
+    const cwd = db.prepare('SELECT cwd FROM records WHERE id = ?').pluck()
+    expect(cwd.get('rec-1')).toBe('')
+    appendFileSync(sourceFile, '{broken\n{"type":"assistant","cwd":"/work/project"}\n')
+    await backfillCwd(db)
+    expect(cwd.get('rec-1')).toBe('/work/project')
     expect(getUnsyncedRecords(db).map(r => r.id)).toContain('rec-1')
   })
 })

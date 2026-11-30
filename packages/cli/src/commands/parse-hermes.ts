@@ -138,10 +138,10 @@ function readHermes(
       : inferProvider(model)
 
     const inputTokens = session.input_tokens
-    const outputTokens = session.output_tokens
     const cacheReadTokens = session.cache_read_tokens
     const cacheWriteTokens = session.cache_write_tokens
     const thinkingTokens = session.reasoning_tokens
+    const outputTokens = Math.max(0, session.output_tokens - thinkingTokens)
 
     const tokenArgs = { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, thinkingTokens }
 

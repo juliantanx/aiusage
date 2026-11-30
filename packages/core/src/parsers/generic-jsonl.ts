@@ -77,6 +77,17 @@ function codeBuddyUsage(parsed: any): Usage | null {
 }
 
 function usageFromAny(parsed: any, tool?: Tool): Usage | null {
+  if (tool === 'gemini' && parsed?.type === 'gemini' && parsed.tokens && typeof parsed.tokens === 'object') {
+    const { input, output, cached, thoughts, tool: toolInput } = parsed.tokens
+    const cacheReadTokens = num(cached)
+    return {
+      inputTokens: Math.max(0, num(input) - cacheReadTokens) + num(toolInput),
+      outputTokens: num(output),
+      cacheReadTokens,
+      cacheWriteTokens: 0,
+      thinkingTokens: num(thoughts),
+    }
+  }
   if (tool === 'codebuddy') {
     const cb = codeBuddyUsage(parsed)
     if (cb) return cb
@@ -224,7 +235,13 @@ export class GenericJsonlParser implements Parser {
       ?? normalized?.payload?.timestamp,
       context.now,
     )
-    const recordId = recordIdFor(context, context.sourceFile, context.lineOffset)
+    // Gemini appends a complete copy when a message is updated, including its
+    // existing usage. Store one record per message even across separate parses.
+    const geminiId = this.tool === 'gemini' && normalized?.type === 'gemini'
+      && typeof normalized.id === 'string' && normalized.id
+    const recordId = geminiId
+      ? recordIdFor(context, `${context.sourceFile}:gemini:${geminiId}`, 0)
+      : recordIdFor(context, context.sourceFile, context.lineOffset)
     const hasPrice = resolvePrice(model) != null
     const cost = hasPrice ? calculateCost(model, usage, context.exchangeRate) : 0
 

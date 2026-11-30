@@ -2,14 +2,21 @@ import type Database from 'better-sqlite3'
 import type { ToolCallRecord } from '@aiusage/core'
 import { generateBlockToolCallId, generateToolCallId } from '@aiusage/core'
 
+const toolCallUpserts = new WeakMap<Database.Database, Database.Statement>()
+
 export function insertToolCall(db: Database.Database, tc: ToolCallRecord): void {
-  db.prepare(`
-    INSERT OR REPLACE INTO tool_calls (id, record_id, tool, name, ts, call_index)
-    VALUES (@id, @recordId, @tool, @name, @ts, @callIndex)
-  `).run({
+  let upsert = toolCallUpserts.get(db)
+  if (!upsert) {
+    upsert = db.prepare(`
+      INSERT OR REPLACE INTO tool_calls (id, record_id, tool, name, ts, call_index)
+      VALUES (@id, @recordId, @tool, @name, @ts, @callIndex)
+    `)
+    toolCallUpserts.set(db, upsert)
+  }
+  upsert.run({
     id: tc.id,
     recordId: tc.recordId ?? null,
-    tool: tc.recordId ? null : (tc as any).tool,
+    tool: tc.recordId ? null : tc.tool ?? null,
     name: tc.name,
     ts: tc.ts,
     callIndex: tc.callIndex,

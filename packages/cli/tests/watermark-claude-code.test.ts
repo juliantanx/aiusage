@@ -67,13 +67,13 @@ describe('WatermarkManager Claude Code parser version', () => {
   it('clears Claude Code entries of a legacy flat watermark', () => {
     writeFileSync(watermarkPath, JSON.stringify({
       'claude-code': { '/claude/a.jsonl': entry },
-      codex: { '/codex/rollout.jsonl': entry },
+      pi: { '/pi/session.jsonl': entry },
     }), 'utf-8')
 
     const wm = new WatermarkManager(watermarkPath)
 
     expect(wm.getEntry('claude-code', '/claude/a.jsonl')).toBeNull()
-    expect(wm.getEntry('codex', '/codex/rollout.jsonl')).toEqual(entry)
+    expect(wm.getEntry('pi', '/pi/session.jsonl')).toEqual(entry)
   })
 
   it('writes the version into a new watermark file', () => {

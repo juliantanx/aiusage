@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   test-core:
@@ -34,16 +38,28 @@ jobs:
       - name: Build core
         run: pnpm --filter @aiusage/core build
 
+      - name: Type-check core and web
+        if: matrix.node-version == '20'
+        run: |
+          pnpm --filter @aiusage/web exec svelte-kit sync
+          pnpm --filter @aiusage/core --filter @aiusage/web exec tsc --noEmit
+
       - name: Test core & web
         run: pnpm --filter @aiusage/core --filter @aiusage/web test
 
   test-native:
-    name: Native (Node.js ${{ matrix.node-version }})
-    runs-on: ubuntu-latest
+    name: Native (${{ matrix.os }}, Node.js ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        node-version: ['22', '24', '26']
+        os: [ubuntu-latest]
+        node-version: ['20', '22', '24', '26']
+        include:
+          - os: windows-latest
+            node-version: '24'
+          - os: macos-latest
+            node-version: '24'
 
     steps:
       - name: Checkout
@@ -64,9 +80,15 @@ jobs:
       - name: Build core
         run: pnpm --filter @aiusage/core build
 
+      - name: Type-check CLI and widget
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == '20'
+        run: |
+          pnpm --filter @juliantanx/aiusage exec tsc --noEmit
+          pnpm --filter @juliantanx/aiusage-widget exec tsc --noEmit
+
       - name: Test cli & widget
         run: |
-          pnpm --filter @juliantanx/aiusage test
+          pnpm --filter @juliantanx/aiusage run test --maxWorkers=2 --testTimeout=15000
           pnpm --filter @juliantanx/aiusage-widget test
 
   test-site:
@@ -93,7 +115,10 @@ jobs:
         run: pnpm --filter @aiusage/core build
 
       - name: Test site
-        run: pnpm --filter @aiusage/site test
+        run: pnpm --filter @aiusage/site run test --maxWorkers=2
+
+      - name: Type-check site
+        run: pnpm --filter @aiusage/site exec tsc --noEmit
 
       - name: Build site
         run: pnpm --filter @aiusage/site build

@@ -1,5 +1,7 @@
 import { writable, derived } from 'svelte/store'
 
+/** @typedef {{ [key: string]: string | TranslationGroup }} TranslationGroup */
+/** @type {Record<string, TranslationGroup>} */
 const translations = {
   en: {
     nav: {
@@ -1052,11 +1054,11 @@ export function toggleLang() {
 
 export const t = derived(lang, ($lang) => {
   const dict = translations[$lang] || translations.en
-  return (key) => {
-    const parts = key.split('.')
+  return (/** @type {string} */ key) => {
+    /** @type {string | TranslationGroup | undefined} */
     let result = dict
-    for (const part of parts) {
-      result = result?.[part]
+    for (const part of key.split('.')) {
+      result = typeof result === 'object' ? result?.[part] : undefined
     }
     return result || key
   }

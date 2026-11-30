@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
 import type { StatsRecord } from '@aiusage/core'
 import { calculateCost, inferProvider, recordIdFor, type RecordIdBuilder } from '@aiusage/core'
+import { decompress } from 'fzstd'
 import type { TimestampIdCursor } from '../watermark.js'
 
 export interface ZedImportOptions {
@@ -88,15 +89,16 @@ export function runParseZed(db: Database.Database, options: ZedImportOptions): Z
 
   for (const row of rows) {
     nextCursor = { lastCreatedAt: String(row.updated_at ?? ''), lastId: String(row.id ?? '') }
-    if (String(row.data_type ?? '').toLowerCase() !== 'json') {
+    const dataType = String(row.data_type ?? '').toLowerCase()
+    if (dataType !== 'json' && dataType !== 'zstd') {
       errors.push(`thread ${row.id}: skipped unsupported data_type ${row.data_type}`)
       continue
     }
 
     let thread: any
     try {
-      const raw = Buffer.isBuffer(row.data) ? row.data.toString('utf8') : String(row.data ?? '')
-      thread = JSON.parse(raw)
+      const data = dataType === 'zstd' ? Buffer.from(decompress(row.data)) : row.data
+      thread = JSON.parse(Buffer.isBuffer(data) ? data.toString('utf8') : String(data ?? ''))
     } catch (e) {
       errors.push(`thread ${row.id}: ${e instanceof Error ? e.message : e}`)
       continue
@@ -105,15 +107,15 @@ export function runParseZed(db: Database.Database, options: ZedImportOptions): Z
     if (thread?.imported === true) continue
     const model = typeof thread?.model?.model === 'string' && thread.model.model.trim() ? thread.model.model.trim() : 'unknown'
     const provider = typeof thread?.model?.provider === 'string' && thread.model.provider.trim() ? thread.model.provider.trim() : inferProvider(model)
-    const request = sumRequestUsage(thread?.request_token_usage)
-    const fallback = readUsage(thread?.cumulative_token_usage)
-    const usage = request.inputTokens + request.outputTokens + request.cacheReadTokens + request.cacheWriteTokens > 0 ? request : fallback
+    const usage = thread?.cumulative_token_usage != null
+      ? readUsage(thread.cumulative_token_usage)
+      : sumRequestUsage(thread?.request_token_usage)
     if (usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheWriteTokens === 0) continue
 
     const cost = model !== 'unknown' ? calculateCost(model, { ...usage, thinkingTokens: 0 }, exchangeRate) : 0
     const recordTs = parseTs(row.created_at || row.updated_at, now)
     records.push({
-      id: recordIdFor(options, `${dbPath}:${row.id}`, recordTs),
+      id: recordIdFor(options, `${dbPath}:${row.id}`, 0),
       ts: recordTs,
       ingestedAt: now,
       updatedAt: now,

@@ -204,6 +204,33 @@ function getDateRangeFilter(range: string | null, from: string | null, to: strin
   return { where: `AND ${ts} >= @start AND ${ts} < @end`, params: { start, end } }
 }
 
+function getToolCallRange(range: string | null, from: string | null, to: string | null, weekStart: 0 | 1) {
+  const recordRange = getDateRangeFilter(range, from, to, 'r', weekStart)
+  if (!recordRange.where) {
+    return {
+      params: recordRange.params,
+      from: `FROM (
+        SELECT tc.name, COALESCE(r.tool, tc.tool) AS tool, r.device_instance_id
+        FROM tool_calls tc LEFT JOIN records r ON r.id = tc.record_id
+      ) tc`,
+    }
+  }
+  const orphanRange = recordRange.where.replaceAll('r.ts', 'tc.ts')
+
+  return {
+    params: recordRange.params,
+    from: `FROM (
+      SELECT tc.name, r.tool, r.device_instance_id
+      FROM records r JOIN tool_calls tc ON tc.record_id = r.id
+      WHERE 1=1 ${recordRange.where}
+      UNION ALL
+      SELECT tc.name, tc.tool, NULL AS device_instance_id
+      FROM tool_calls tc LEFT JOIN records r ON r.id = tc.record_id
+      WHERE r.id IS NULL ${orphanRange}
+    ) tc`,
+  }
+}
+
 function json(res: http.ServerResponse, data: unknown, status = 200): void {
   res.writeHead(status, { 'Content-Type': 'application/json' })
   res.end(JSON.stringify(data))
@@ -775,39 +802,31 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
           byTool[row.tool] = { tokens: row.tokens, cost: row.cost }
         }
 
-        // LEFT JOIN + COALESCE so orphan tool calls (record_id IS NULL) are still
-        // counted. Orphan calls have no records row; for device filtering we treat
-        // them as local (r.device_instance_id IS NULL), and for date/tool we fall
-        // back to tc.ts / tc.tool.
-        const drJoin = getDateRangeFilter(range, from, to, 'r', weekStart)
-        const drJoinO = drJoin.where.replaceAll('r.ts', 'COALESCE(r.ts, tc.ts)')
-        const dfJoinRaw = df.where ? df.where.replace(/device_instance_id/g, 'r.device_instance_id') : ''
-        // Orphan tool calls (record_id IS NULL) are local by definition; include them
-        // when filtering to the current device. Use a word-boundary-safe replace so the
-        // @deviceId param name is not split.
-        const dfJoin = dfJoinRaw.replace(
-          /r\.device_instance_id\s*=\s*@\w+/,
-          '(r.device_instance_id IS NULL OR r.device_instance_id = @deviceId)',
+        // Linked calls use the usage record's date; orphan calls use their own.
+        // The two branches let SQLite use the timestamp index for each source.
+        const calls = getToolCallRange(range, from, to, weekStart)
+        // Orphan calls are local for the device filter.
+        const dfCalls = df.where.replace(
+          /device_instance_id\s*=\s*@deviceId/,
+          '(device_instance_id IS NULL OR device_instance_id = @deviceId)',
         )
-        const tfJoin = getToolFilter(tool, 'r')
-        const tfJoinO = tfJoin.where.replaceAll('r.tool', 'COALESCE(r.tool, tc.tool)')
+        const tfCalls = getToolFilter(tool)
+        const callParams = { ...calls.params, ...df.params, ...tfCalls.params }
         const topToolCalls = db.prepare(`
-          SELECT tc.name, COUNT(*) AS count
-          FROM tool_calls tc
-          LEFT JOIN records r ON r.id = tc.record_id
-          WHERE 1=1 ${dfJoin} ${drJoinO} ${tfJoinO}
-          GROUP BY tc.name ORDER BY count DESC LIMIT 10
-        `).all({ ...drJoin.params, ...df.params, ...tfJoin.params }) as any[]
+          SELECT name, COUNT(*) AS count
+          ${calls.from}
+          WHERE 1=1 ${dfCalls} ${tfCalls.where}
+          GROUP BY name ORDER BY count DESC LIMIT 10
+        `).all(callParams) as any[]
 
         const topMcpServersRaw = db.prepare(`
-          SELECT tc.name, COUNT(*) AS count
-          FROM tool_calls tc
-          LEFT JOIN records r ON r.id = tc.record_id
-          WHERE tc.name LIKE 'mcp\\_\\_%' ESCAPE '\\'
-            AND INSTR(SUBSTR(tc.name, 6), '__') > 0
-            ${dfJoin} ${drJoinO} ${tfJoinO}
-          GROUP BY tc.name ORDER BY count DESC
-        `).all({ ...drJoin.params, ...df.params, ...tfJoin.params }) as any[]
+          SELECT name, COUNT(*) AS count
+          ${calls.from}
+          WHERE name LIKE 'mcp\\_\\_%' ESCAPE '\\'
+            AND INSTR(SUBSTR(name, 6), '__') > 0
+            ${dfCalls} ${tfCalls.where}
+          GROUP BY name ORDER BY count DESC
+        `).all(callParams) as any[]
 
         // Aggregate by server (multiple mcp__server__X tools collapse to one server)
         const mcpServerMap = new Map<string, number>()
@@ -1086,20 +1105,8 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
           return
         }
 
-        // Use COALESCE so orphan tool calls (record_id IS NULL, e.g. from ZCode,
-        // Codex backfill) are still counted. They have no matching records row,
-        // so we fall back to tc.ts / tc.tool for filtering.
-        const drRaw = getDateRangeFilter(range, from, to, 'r', weekStart)
-        const dr = {
-          where: drRaw.where.replaceAll('r.ts', 'COALESCE(r.ts, tc.ts)'),
-          params: drRaw.params,
-        }
-        const tool = url.searchParams.get('tool')
-        const tfRaw = getToolFilter(tool, 'r')
-        const tf = {
-          where: tfRaw.where.replaceAll('r.tool', 'COALESCE(r.tool, tc.tool)'),
-          params: tfRaw.params,
-        }
+        const calls = getToolCallRange(range, from, to, weekStart)
+        const tf = getToolFilter(url.searchParams.get('tool'))
         const toolType = url.searchParams.get('toolType')
         if (toolType && !['mcp', 'skill', 'builtin'].includes(toolType)) {
           json(res, { error: { code: 'INVALID_PARAM', message: 'Invalid toolType' } }, 400)
@@ -1107,20 +1114,13 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
         }
         const ttf = getToolTypeFilter(toolType)
 
-        const totalRow = db.prepare(`
-          SELECT COUNT(*) AS total FROM tool_calls tc
-          LEFT JOIN records r ON r.id = tc.record_id
-          WHERE 1=1 ${dr.where} ${tf.where} ${ttf}
-        `).get({ ...dr.params, ...tf.params }) as any
-        const total = totalRow.total || 1
-
         const rows = db.prepare(`
-          SELECT tc.name, COUNT(*) AS count
-          FROM tool_calls tc
-          LEFT JOIN records r ON r.id = tc.record_id
-          WHERE 1=1 ${dr.where} ${tf.where} ${ttf}
-          GROUP BY tc.name ORDER BY count DESC
-        `).all({ ...dr.params, ...tf.params }) as any[]
+          SELECT name, COUNT(*) AS count
+          ${calls.from}
+          WHERE 1=1 ${tf.where} ${ttf}
+          GROUP BY name ORDER BY count DESC
+        `).all({ ...calls.params, ...tf.params }) as { name: string; count: number }[]
+        const total = rows.reduce((sum, row) => sum + row.count, 0) || 1
 
         const toolCalls = rows.map(r => {
           const type = classifyToolCall(r.name)

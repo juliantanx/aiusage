@@ -70,6 +70,7 @@ export interface ToolCallRecord {
   ts: number                           // 调用时间戳（毫秒）
   callIndex: number                    // 同一 record 内的工具调用序号
   blockKey?: string                    // Claude Code: the key the id is built from with the record id (generateBlockToolCallId)
+  tool?: Tool                          // Source tool for calls without a record
 }
 
 export interface SyncRecord {
@@ -140,6 +141,7 @@ export interface ParseContext {
 export interface ParseResult {
   record: StatsRecord | null
   toolCalls: ToolCallRecord[]
+  discardedUsage?: boolean            // A formerly counted usage line that should be removed from the cache
 }
 
 export interface Parser {

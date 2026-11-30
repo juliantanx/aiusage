@@ -108,23 +108,24 @@ describe('WatermarkManager', () => {
   it('migrates legacy flat watermark format to new envelope', () => {
     const legacyData = {
       'claude-code': {},
-      'codex': { '/path/file.jsonl': { offset: 500, size: 500, mtime: 1000 } },
+      'pi': { '/path/file.jsonl': { offset: 500, size: 500, mtime: 1000 } },
       'openclaw': {},
     }
     writeFileSync(watermarkPath, JSON.stringify(legacyData), 'utf-8')
 
     const wm = new WatermarkManager(watermarkPath)
-    expect(wm.getEntry('codex', '/path/file.jsonl')!.offset).toBe(500)
+    expect(wm.getEntry('pi', '/path/file.jsonl')!.offset).toBe(500)
     expect(wm.getOpenCodeCursor()).toBeNull()
 
     // Verify it round-trips into new format
     wm.save()
     const wm2 = new WatermarkManager(watermarkPath)
-    expect(wm2.getEntry('codex', '/path/file.jsonl')!.offset).toBe(500)
+    expect(wm2.getEntry('pi', '/path/file.jsonl')!.offset).toBe(500)
   })
 
   it('clears only stale Grok entries when upgrading the Grok parser', () => {
     writeFileSync(watermarkPath, JSON.stringify({
+      codexParserVersion: 1,
       files: {
         grok: { '/old/updates.jsonl': { offset: 100, size: 100, mtime: 1 } },
         codex: { '/codex/session.jsonl': { offset: 200, size: 200, mtime: 2 } },
@@ -154,6 +155,7 @@ describe('WatermarkManager', () => {
 
   it('clears stale CodeBuddy entries when upgrading the CodeBuddy parser', () => {
     writeFileSync(watermarkPath, JSON.stringify({
+      codexParserVersion: 1,
       files: {
         codebuddy: { '/cb/session.jsonl': { offset: 400, size: 400, mtime: 4 } },
         codex: { '/codex/session.jsonl': { offset: 200, size: 200, mtime: 2 } },
@@ -183,6 +185,7 @@ describe('WatermarkManager', () => {
 
   it('clears stale Antigravity entries when upgrading the Antigravity parser', () => {
     writeFileSync(watermarkPath, JSON.stringify({
+      codexParserVersion: 1,
       files: {
         antigravity: { '/ag/conversations/session.db': { offset: 12, size: 4096, mtime: 6 } },
         codex: { '/codex/session.jsonl': { offset: 200, size: 200, mtime: 2 } },
@@ -204,6 +207,7 @@ describe('WatermarkManager', () => {
 
   it('clears stale CodeFuse entries when upgrading the CodeFuse parser', () => {
     writeFileSync(watermarkPath, JSON.stringify({
+      codexParserVersion: 1,
       files: {
         codefuse: { '/cf/engine/codex/sessions/rollout-a.jsonl': { offset: 12, size: 12, mtime: 6 } },
         codex: { '/codex/sessions/rollout-b.jsonl': { offset: 200, size: 200, mtime: 2 } },

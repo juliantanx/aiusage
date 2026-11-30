@@ -32,6 +32,7 @@ describe('WatermarkManager CodeFuse parser version 2', () => {
       },
       grokParserVersion: 1,
       codebuddyParserVersion: 1,
+      codexParserVersion: 1,
       antigravityParserVersion: 1,
       ...(codefuseParserVersion === undefined ? {} : { codefuseParserVersion }),
     }), 'utf-8')
@@ -42,7 +43,6 @@ describe('WatermarkManager CodeFuse parser version 2', () => {
 
     const wm = new WatermarkManager(watermarkPath)
     expect(wm.getEntry('codefuse', CODEFUSE_FILE)).toBeNull()
-    // Stored Codex rows are corrected by migration v16, not by a re-import.
     expect(wm.getEntry('codex', CODEX_FILE)?.offset).toBe(200)
 
     wm.save()

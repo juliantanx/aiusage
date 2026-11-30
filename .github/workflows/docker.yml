@@ -11,7 +11,13 @@ env:
   IMAGE_NAME: juliantanx/aiusage
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: write
