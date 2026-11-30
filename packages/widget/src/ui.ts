@@ -30,8 +30,8 @@ export function shouldHideWindowOnBlur(isPackaged: boolean): boolean {
   return isPackaged
 }
 
-export function shouldHideWindowOnClose(_: boolean): boolean {
-  return true
+export function shouldHideWindowOnClose(quitting: boolean): boolean {
+  return !quitting
 }
 
 export interface Bounds {

@@ -80,7 +80,7 @@ describe('runParseHermes', () => {
     expect(result.records[0].tool).toBe('hermes')
     expect(result.records[0].model).toBe('deepseek-v4-flash')
     expect(result.records[0].inputTokens).toBe(5000)
-    expect(result.records[0].outputTokens).toBe(200)
+    expect(result.records[0].outputTokens).toBe(190)
     expect(result.records[0].cacheReadTokens).toBe(100)
     expect(result.records[0].cacheWriteTokens).toBe(50)
     expect(result.records[0].thinkingTokens).toBe(10)

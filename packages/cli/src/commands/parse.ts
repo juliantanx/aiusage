@@ -1,10 +1,12 @@
 import Database from 'better-sqlite3'
-import { readFileSync, statSync, existsSync, openSync, readSync, closeSync } from 'node:fs'
+import { readFileSync, statSync, existsSync, openSync, readSync, closeSync, createReadStream } from 'node:fs'
 import { basename, join, dirname } from 'node:path'
 import { hostname } from 'node:os'
 import { Aggregator, resolveExchangeRate, generateToolCallId, claudeCodeToolCall, inferProvider, calculateCost, resolvePrice, recordIdFor, normalizeCodeFuseModel, parseTimestamp, type RecordIdBuilder, type StatsRecord, type Tool } from '@aiusage/core'
 import type { ToolCallRecord } from '@aiusage/core'
 import { insertChangedRecords, insertRecord, LOCAL_RECORDS_WHERE, backfillUnknownDeviceInstanceId, recordIdsForReread, type RereadRecordIds } from '../db/records.js'
+import { NEXT_UPDATED_AT } from '../db/record-version.js'
+import { extractSessionId, FILE_SCOPED_SESSION_TOOLS } from './session-id.js'
 import { insertToolCall, deleteAdoptedToolCall, deletePositionalCounterpart, hasPositionalToolCallId } from '../db/tool-calls.js'
 import { getState } from '../init.js'
 import { loadConfig, AIUSAGE_DIR } from '../config.js'
@@ -24,7 +26,7 @@ import { runParseZcode } from './parse-zcode.js'
 import { runParseTrae } from './parse-trae.js'
 import { runParseCodeBuddy } from './parse-codebuddy.js'
 import { runParseAntigravity } from './parse-antigravity.js'
-import { cursorTranscriptComposerId, deleteCursorTranscriptEstimates, hasCursorDatabaseRecord, kiroLogLineId, prefixFingerprint, repairImporterDuplicates, replaceKiroLogLines, replaceSourceRecords, replaceSourceSnapshot } from './importer-duplicates.js'
+import { cursorTranscriptComposerId, deleteCursorTranscriptEstimates, deleteLocalRecords, hasCursorDatabaseRecord, kiroLogLineId, prefixFingerprint, repairImporterDuplicates, replaceKiroLogLines, replaceSourceRecords, replaceSourceSnapshot } from './importer-duplicates.js'
 import type { ProgressInfo } from '../progress.js'
 
 interface ParseResult {
@@ -41,12 +43,13 @@ interface ToolPaths {
 }
 
 const CURRENT_TOOL_CALL_BACKFILL_VERSION = 1
+const STATELESS_JSONL_TOOLS = new Set<Tool>([...FILE_SCOPED_SESSION_TOOLS, 'pi'])
 
 // Re-export for backward compatibility with other modules that import from here
 export { defaultOpenCodeDbPath, defaultHermesDbPath, defaultQoderDbPath, defaultCursorDbPath, defaultKiloDbPath, defaultGooseDbPath, defaultZedDbPath, defaultZcodeDbPath } from '../discovery.js'
 
 /**
- * Extract cwd from a parsed JSONL first-line object.
+ * Extract cwd from a parsed JSONL line.
  * Different tools store cwd in different locations:
  * - Claude Code: top-level `cwd`
  * - Codex: `payload.cwd` (type: session_meta)
@@ -68,52 +71,33 @@ function extractCwdFromJson(data: Record<string, unknown>): string | undefined {
   return undefined
 }
 
-function extractSessionId(filePath: string, tool: Tool): string {
-  if (tool === 'claude-code') {
-    // Extract from path like ~/.claude/projects/<project>/<session>.jsonl
-    const parts = filePath.split('/')
-    const filename = parts[parts.length - 1]
-    return filename.replace('.jsonl', '')
+function readFirstLogLine(fd: number): string {
+  const chunks: Buffer[] = []
+  for (let position = 0;;) {
+    const chunk = Buffer.alloc(4096)
+    const size = readSync(fd, chunk, 0, chunk.length, position)
+    if (size === 0) break
+    const data = chunk.subarray(0, size)
+    const newline = data.indexOf(0x0a)
+    chunks.push(newline === -1 ? data : data.subarray(0, newline))
+    if (newline !== -1) break
+    position += size
   }
-  if (tool === 'codex') {
-    // Extract from path like ~/.codex/sessions/2026/04/22/rollout-<uuid>.jsonl
-    const filename = filePath.split('/').pop() ?? ''
-    const match = filename.match(/rollout-(.+)\.jsonl$/)
-    return match ? match[1] : filename.replace('.jsonl', '')
+  return Buffer.concat(chunks).toString('utf8')
+}
+
+function readStatelessLogTail(filePath: string, offset: number, end: number): { firstLine: string; content: string } | null {
+  if (offset <= 0 || offset >= end) return null
+  const fd = openSync(filePath, 'r')
+  try {
+    const lastByte = Buffer.alloc(1)
+    if (readSync(fd, lastByte, 0, 1, offset - 1) !== 1 || lastByte[0] !== 0x0a) return null
+    const tail = Buffer.alloc(end - offset)
+    if (readSync(fd, tail, 0, tail.length, offset) !== tail.length) return null
+    return { firstLine: readFirstLogLine(fd), content: tail.toString('utf8') }
+  } finally {
+    closeSync(fd)
   }
-  if (tool === 'openclaw') {
-    // Extract from path like ~/.openclaw/agents/main/sessions/<uuid>.jsonl
-    const filename = filePath.split('/').pop() ?? ''
-    return filename.replace('.jsonl', '')
-  }
-  if (tool === 'qoder') {
-    // Extract from path like ~/.qoder/logs/sessions/<project>/<session>/segments/<segment>.jsonl
-    const parts = filePath.replace(/\\/g, '/').split('/').filter(Boolean)
-    const segmentsIndex = parts.lastIndexOf('segments')
-    if (segmentsIndex > 0) return parts[segmentsIndex - 1]
-    const filename = parts[parts.length - 1] ?? ''
-    return filename.replace('.jsonl', '') || 'unknown'
-  }
-  if (tool === 'copilot') {
-    // OTEL: ~/.copilot/otel/copilot-otel-20250601.jsonl → filename
-    const parts = filePath.split('/')
-    return (parts.pop() ?? '').replace('.jsonl', '')
-  }
-  if (tool === 'pi') {
-    // Extract UUID from filename like 2026-06-08T14-04-37-182Z_019ea78c-b5be-711c-8f30-c8fc56c92b85.jsonl
-    const filename = filePath.split('/').pop() ?? ''
-    const match = filename.match(/_([^_]+)\.jsonl$/)
-    return match ? match[1] : filename.replace('.jsonl', '')
-  }
-  if (tool === 'codefuse') {
-    const filename = basename(filePath)
-    const snapshotMatch = filename.match(/^ant_cc_(.+)\.json$/)
-    if (snapshotMatch) return snapshotMatch[1]
-    const rolloutMatch = filename.match(/rollout-(.+)\.jsonl$/)
-    if (rolloutMatch) return rolloutMatch[1]
-    return filename.replace(/\.jsonl$/, '').replace(/\.json$/, '') || 'unknown'
-  }
-  return 'unknown'
 }
 
 const CHARS_PER_TOKEN = 4
@@ -215,6 +199,14 @@ function normalizeKiroModel(value: unknown): string {
     .replace(/^(anthropic\.|openai\.|aws\.)/, '')
     .replace(/:\d+$/, '')
     .replace(/-\d{8}-v\d+(?:-\d+)?$/i, '')
+}
+
+function insertParsedBatch(db: Database.Database, records: StatsRecord[], toolCalls: ToolCallRecord[] = []): void {
+  if (records.length === 0 && toolCalls.length === 0) return
+  db.transaction(() => {
+    for (const record of records) insertRecord(db, record)
+    for (const tc of toolCalls) insertToolCall(db, tc)
+  })()
 }
 
 /**
@@ -655,13 +647,20 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
     if (filterTool && tool !== filterTool) continue
     const toolTotal = paths.length
     let toolIndex = 0
+    let toolWatermarkChanged = false
 
     for (const filePath of paths) {
       toolIndex++
       try {
         const stat = statSync(filePath)
         const entry = wm.getEntry(tool, filePath)
-        const offset = entry?.offset ?? 0
+        const stateless = STATELESS_JSONL_TOOLS.has(tool)
+        const replaced = stateless && entry && (
+          stat.size < entry.size || (entry.fileIdentity && (
+            stat.dev !== entry.fileIdentity.dev || stat.ino !== entry.fileIdentity.ino
+          ))
+        )
+        const offset = replaced ? 0 : (entry?.offset ?? 0)
 
         if (tool === 'antigravity' && filePath.endsWith('.db')) {
           // Query from the row cursor even when the main file is unchanged because
@@ -679,7 +678,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
               startIndex: entry && stat.size >= entry.size ? offset : 0,
               exchangeRate,
             })
-            for (const record of result.records) insertRecord(db, record)
+            insertParsedBatch(db, result.records)
             parsedCount += result.records.length
             errors.push(...result.errors.map((error) => `${filePath}: ${error}`))
             wm.setEntry(tool, filePath, {
@@ -687,7 +686,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
               size: stat.size,
               mtime: stat.mtimeMs,
             })
-            wm.save()
+            toolWatermarkChanged = true
           } finally {
             antigravityDb.close()
           }
@@ -722,17 +721,15 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             now: Date.now(),
             exchangeRate,
           })
-          for (const record of result.records) {
-            insertRecord(db, record)
-            parsedCount++
-          }
+          insertParsedBatch(db, result.records)
+          parsedCount += result.records.length
           errors.push(...result.errors)
           wm.setEntry(tool, filePath, {
             offset: stat.size,
             size: stat.size,
             mtime: stat.mtimeMs,
           })
-          wm.save()
+          toolWatermarkChanged = true
           onProgress({ phase: 'Parsing logs', tool, current: toolIndex, total: toolTotal, records: parsedCount, toolCalls: toolCallCount })
           continue
         }
@@ -748,17 +745,15 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             now: Date.now(),
             exchangeRate,
           })
-          for (const record of result.records) {
-            insertRecord(db, record)
-            parsedCount++
-          }
+          insertParsedBatch(db, result.records)
+          parsedCount += result.records.length
           errors.push(...result.errors)
           wm.setEntry(tool, filePath, {
             offset: stat.size,
             size: stat.size,
             mtime: stat.mtimeMs,
           })
-          wm.save()
+          toolWatermarkChanged = true
           onProgress({ phase: 'Parsing logs', tool, current: toolIndex, total: toolTotal, records: parsedCount, toolCalls: toolCallCount })
           continue
         }
@@ -773,17 +768,15 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             now: Date.now(),
             exchangeRate,
           })
-          for (const record of result.records) {
-            insertRecord(db, record)
-            parsedCount++
-          }
+          insertParsedBatch(db, result.records)
+          parsedCount += result.records.length
           errors.push(...result.errors)
           wm.setEntry(tool, filePath, {
             offset: stat.size,
             size: stat.size,
             mtime: stat.mtimeMs,
           })
-          wm.save()
+          toolWatermarkChanged = true
           onProgress({ phase: 'Parsing logs', tool, current: toolIndex, total: toolTotal, records: parsedCount, toolCalls: toolCallCount })
           continue
         }
@@ -857,7 +850,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             mtime: stat.mtimeMs,
             headFingerprint: prefixFingerprint(buffer, nextOffset) ?? undefined,
           })
-          wm.save()
+          toolWatermarkChanged = true
           onProgress({ phase: 'Parsing logs', tool, current: toolIndex, total: toolTotal, records: parsedCount, toolCalls: toolCallCount })
           continue
         }
@@ -880,11 +873,13 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             // A backup selected again is still a user-visible import. Keep the
             // record version and sync state, but advance its import timestamp.
             const stampImport = db.prepare('UPDATE records SET ingested_at = ? WHERE id = ?')
-            for (const record of result.records) {
-              insertRecord(db, record)
-              stampImport.run(record.ingestedAt, record.id)
-              parsedCount++
-            }
+            db.transaction(() => {
+              for (const record of result.records) {
+                insertRecord(db, record)
+                stampImport.run(record.ingestedAt, record.id)
+              }
+            })()
+            parsedCount += result.records.length
           }
           errors.push(...result.errors)
           warnings.push(...result.warnings)
@@ -893,7 +888,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             size: stat.size,
             mtime: stat.mtimeMs,
           })
-          wm.save()
+          toolWatermarkChanged = true
           onProgress({ phase: 'Parsing logs', tool, current: toolIndex, total: toolTotal, records: parsedCount, toolCalls: toolCallCount })
           continue
         }
@@ -952,22 +947,29 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             size: stat.size,
             mtime: stat.mtimeMs,
           })
-          wm.save()
+          toolWatermarkChanged = true
           onProgress({ phase: 'Parsing logs', tool, current: toolIndex, total: toolTotal, records: parsedCount, toolCalls: toolCallCount })
           continue
         }
 
-        const content = readFileSync(filePath, 'utf-8')
+        const tail = stateless ? readStatelessLogTail(filePath, offset, stat.size) : null
+        const content = tail?.content ?? readFileSync(filePath, 'utf-8')
         const lines = content.split('\n')
-        let byteOffset = 0
+        let byteOffset = tail ? offset : 0
 
-        // Extract cwd from the first line (Claude Code: top-level, Codex: payload.cwd)
+        // Codex and other formats may carry cwd in their session header.
         let fileCwd: string | undefined
         let firstData: any
         try {
-          firstData = JSON.parse(lines[0])
+          firstData = JSON.parse(tail?.firstLine ?? lines[0])
           fileCwd = extractCwdFromJson(firstData)
         } catch {}
+
+        if (!fileCwd && tool === 'claude-code') {
+          for (let i = 1; i < lines.length && !fileCwd; i++) {
+            fileCwd = readCwdFromLine(lines[i])
+          }
+        }
 
         const sessionId = tool === 'codefuse' && typeof firstData?.sessionId === 'string' && firstData.sessionId
           ? firstData.sessionId
@@ -982,6 +984,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
         // keeps its updated_at and stays synced.
         const pendingRecords = new Map<string, StatsRecord>()
         const pendingToolCalls: Array<{ tc: ToolCallRecord; lineOffset: number }> = []
+        const discardedOffsets = new Set<number>()
         // A Claude Code log read from its start writes all of its tool calls
         // again under block-keyed ids, so the row an earlier release stored
         // for each of those calls under a positional id is removed with it.
@@ -1030,8 +1033,11 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
 
           const result = aggregator.parseLine(line, context)
           if (result) {
+            if (result.discardedUsage) discardedOffsets.add(byteOffset)
             if (result.record) {
-              pendingRecords.set(result.record.id, result.record)
+              const prior = tool === 'gemini' ? pendingRecords.get(result.record.id) : undefined
+              const record = prior ? { ...result.record, lineOffset: prior.lineOffset } : result.record
+              pendingRecords.set(record.id, record)
               parsedCount++
             }
 
@@ -1042,6 +1048,19 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           }
 
           byteOffset += Buffer.byteLength(line, 'utf-8') + 1
+        }
+
+        // Finalize in the same transaction as the regular rows. A Codex
+        // call previously attached to a discarded usage event may now be an orphan.
+        for (const result of aggregator.finalize()) {
+          if (result.record) {
+            pendingRecords.set(result.record.id, result.record)
+            parsedCount++
+          }
+          for (const tc of result.toolCalls) {
+            pendingToolCalls.push({ tc, lineOffset: result.record?.lineOffset ?? 0 })
+            toolCallCount++
+          }
         }
 
         // One transaction: a positional row is deleted only together with
@@ -1055,11 +1074,15 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           const storedLines = new Map<string, number>()
           const storedLine = db.prepare('SELECT line_offset FROM records WHERE id = ? AND source_file = ?')
           for (const pending of pendingRecords.values()) {
-            if (replacesPositionalToolCalls) {
+            if (replacesPositionalToolCalls || tool === 'gemini') {
               const stored = storedLine.get(pending.id, filePath) as { line_offset: number } | undefined
               if (stored) storedLines.set(pending.id, stored.line_offset)
             }
-            const record = tool === 'claude-code' ? resolveClaudeCodeRecord(db, pending, filePath) : pending
+            // File and cloud sync derive Gemini's wire id from the source
+            // offset, so updates keep the offset first published for this id.
+            const geminiOffset = tool === 'gemini' ? storedLines.get(pending.id) : undefined
+            const record = tool === 'claude-code' ? resolveClaudeCodeRecord(db, pending, filePath)
+              : geminiOffset === undefined ? pending : { ...pending, lineOffset: geminiOffset }
             if (!record) continue
             // The cwd is part of the row as it is written, so a record this
             // pass changes gets its new updated_at from insertRecord alone;
@@ -1088,33 +1111,25 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             if (tc.recordId) deleteAdoptedToolCall(db, tc, recordIds.copyOf(tc.recordId), filePath, lineOffset)
             insertToolCall(db, tc)
           }
+
+          if (discardedOffsets.size > 0) {
+            const existing = db.prepare(
+              `SELECT id, line_offset FROM records WHERE source_file = ? AND tool = ? AND ${LOCAL_RECORDS_WHERE}`,
+            ).all(filePath, tool) as { id: string; line_offset: number }[]
+            deleteLocalRecords(db, existing.filter(row => discardedOffsets.has(row.line_offset)).map(row => row.id))
+          }
+          if (fileCwd) {
+            db.prepare(`UPDATE records SET cwd = ?, updated_at = ${NEXT_UPDATED_AT} WHERE source_file = ? AND cwd = '' AND ${LOCAL_RECORDS_WHERE}`).run(fileCwd, Date.now(), filePath)
+          }
         })()
-
-        // Handle finalize (orphan tool calls for Codex, deduped fallback records for Copilot OTEL, etc.)
-        const orphanResults = aggregator.finalize()
-        for (const result of orphanResults) {
-          if (result.record) {
-            insertRecord(db, result.record)
-            parsedCount++
-          }
-          for (const tc of result.toolCalls) {
-            insertToolCall(db, tc)
-            toolCallCount++
-          }
-        }
-
-        // Write cwd for all records from this file that don't have it yet.
-        // Bump updated_at so a cwd added to already-synced records re-propagates.
-        if (fileCwd) {
-          db.prepare(`UPDATE records SET cwd = ?, updated_at = ? WHERE source_file = ? AND cwd = ''`).run(fileCwd, Date.now(), filePath)
-        }
 
         wm.setEntry(tool, filePath, {
           offset: stat.size,
           size: stat.size,
           mtime: stat.mtimeMs,
+          fileIdentity: stateless ? { dev: stat.dev, ino: stat.ino } : undefined,
         })
-        wm.save()
+        toolWatermarkChanged = true
         onProgress({ phase: 'Parsing logs', tool, current: toolIndex, total: toolTotal, records: parsedCount, toolCalls: toolCallCount })
       } catch (e) {
         errors.push(`${filePath}: ${e instanceof Error ? e.message : e}`)
@@ -1124,6 +1139,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
         try { aggregator.finalize() } catch {}
       }
     }
+    if (toolWatermarkChanged) wm.save()
   }
 
   // OpenCode: SQLite database
@@ -1215,8 +1231,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           exchangeRate,
         })
 
-        for (const record of result.records) insertRecord(db, record)
-        for (const tc of result.toolCalls) insertToolCall(db, tc)
+        insertParsedBatch(db, result.records, result.toolCalls)
         if (result.nextCursor) {
           wm.setQoderCursor(result.nextCursor)
           wm.save()
@@ -1263,7 +1278,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
         // Every conversation is read on every run: only the records that are
         // new or changed are written and counted.
         parsedCount += insertChangedRecords(db, [...result.records, ...partialRecords])
-        for (const tc of result.toolCalls) insertToolCall(db, tc)
+        insertParsedBatch(db, [], result.toolCalls)
         // Transcripts are read before this database: an estimate stored for a
         // conversation that now has real token counts is superseded.
         deleteCursorTranscriptEstimates(db, result.records.map((record) => record.sessionId))
@@ -1386,7 +1401,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           cursor: wm.getKiroCursor(),
           exchangeRate,
         })
-        for (const record of result.records) insertRecord(db, record)
+        insertParsedBatch(db, result.records)
         if (result.nextCursor) {
           wm.setKiroCursor(result.nextCursor)
           wm.save()
@@ -1402,7 +1417,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
     }
   }
 
-  // Zed: SQLite threads database. Currently imports JSON-encoded thread rows.
+  // Zed: SQLite threads database.
   const zedDbPath = getDbPath('zed') ?? ''
   if ((!filterTool || filterTool === 'zed') && existsSync(zedDbPath)) {
     try {
@@ -1418,7 +1433,20 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
           cursor: wm.getZedCursor(),
           exchangeRate,
         })
-        for (const record of result.records) insertRecord(db, record)
+        const threadRecords = db.prepare(`
+          SELECT id, ts FROM records WHERE source_file = ? AND session_id = ?
+            AND tool = 'zed' AND ${LOCAL_RECORDS_WHERE}
+          ORDER BY ingested_at, ts, id
+        `)
+        db.transaction(() => {
+          for (const record of result.records) {
+            // Older installations used the thread timestamp in the id. Keep
+            // the first stored id for sync and retire later copies of the same thread.
+            const [first, ...copies] = threadRecords.all(zedDbPath, record.sessionId) as { id: string; ts: number }[]
+            insertRecord(db, first ? { ...record, id: first.id, ts: Math.min(record.ts, first.ts) } : record)
+            deleteLocalRecords(db, copies.map(copy => copy.id))
+          }
+        })()
         if (result.nextCursor) {
           wm.setZedCursor(result.nextCursor)
           wm.save()
@@ -1452,8 +1480,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             toolCursor: wm.getZcodeToolCursor(),
             exchangeRate,
           })
-          for (const record of result.records) insertRecord(db, record)
-          for (const tc of result.toolCalls) insertToolCall(db, tc)
+          insertParsedBatch(db, result.records, result.toolCalls)
           if (result.nextCursor) {
             wm.setZcodeCursor(result.nextCursor)
           }
@@ -1557,7 +1584,7 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
   backfillHermesSourceFiles(db)
 
   // Backfill cwd for records parsed before this feature was added.
-  backfillCwd(db)
+  await backfillCwd(db)
 
   // Backfill legacy tool_calls with name='Skill' to extract the specific skill name.
   // Historical rows were stored before the parser learned to read block.input.skill.
@@ -1579,37 +1606,69 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
   return { parsedCount, toolCallCount, errors, warnings }
 }
 
-/**
- * Backfill cwd for records parsed before cwd extraction existed.
- * Reads only the first 2 KB of each source file — enough to find the cwd field.
- *
- * Bumps updated_at on every changed record so the enriched cwd propagates to
- * other devices on the next sync. getUnsyncedRecords selects records where
- * updated_at > synced_at, and mergeRecords only overwrites a remote record when
- * the incoming updatedAt is strictly newer — so without this bump, backfilled
- * cwd never reaches peers and cross-device project stats stay broken (issue #12).
- */
-export function backfillCwd(db: Database.Database): void {
+function readCwdFromLine(line: string): string | undefined {
+  try {
+    return extractCwdFromJson(JSON.parse(line))
+  } catch {
+    return undefined
+  }
+}
+
+const filesWithoutCwd = new WeakMap<Database.Database, Map<string, string>>()
+
+async function readClaudeCodeCwd(path: string): Promise<string | undefined> {
+  let unfinished = ''
+  for await (const chunk of createReadStream(path, { encoding: 'utf8' })) {
+    const lines = (unfinished + chunk).split('\n')
+    unfinished = lines.pop() ?? ''
+    for (const line of lines) {
+      const cwd = readCwdFromLine(line)
+      if (cwd) return cwd
+    }
+  }
+  return readCwdFromLine(unfinished)
+}
+
+/** Backfill local projects and republish the corrected cwd on the next sync. */
+export async function backfillCwd(db: Database.Database): Promise<void> {
   const staleFiles = db.prepare(
-    `SELECT DISTINCT source_file FROM records WHERE cwd = '' AND ${LOCAL_RECORDS_WHERE}`
-  ).all() as { source_file: string }[]
+    `SELECT source_file, MAX(tool = 'claude-code') AS claude_code FROM records
+     WHERE cwd = '' AND ${LOCAL_RECORDS_WHERE} GROUP BY source_file`
+  ).all() as { source_file: string; claude_code: number }[]
+  const previous = filesWithoutCwd.get(db)
+  const unresolved = new Map<string, string>()
   const updateStmt = db.prepare(
-    `UPDATE records SET cwd = ?, updated_at = ? WHERE source_file = ? AND cwd = ''`
+    `UPDATE records SET cwd = ?, updated_at = ${NEXT_UPDATED_AT}
+     WHERE source_file = ? AND cwd = '' AND ${LOCAL_RECORDS_WHERE}`
   )
-  for (const { source_file } of staleFiles) {
+  for (const { source_file, claude_code } of staleFiles) {
     try {
-      const fd = openSync(source_file, 'r')
-      const buf = Buffer.alloc(2048)
-      const n = readSync(fd, buf, 0, 2048, 0)
-      closeSync(fd)
-      const firstLine = buf.subarray(0, n).toString('utf8').split('\n')[0]
-      const data = JSON.parse(firstLine)
-      const cwd = extractCwdFromJson(data)
-      if (cwd) {
-        updateStmt.run(cwd, Date.now(), source_file)
+      const stat = statSync(source_file)
+      if (!stat.isFile()) continue
+      const signature = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`
+      if (previous?.get(source_file) === signature) {
+        unresolved.set(source_file, signature)
+        continue
       }
+
+      let cwd: string | undefined
+      if (claude_code) {
+        cwd = await readClaudeCodeCwd(source_file)
+      } else {
+        const fd = openSync(source_file, 'r')
+        try {
+          const buf = Buffer.alloc(2048)
+          const n = readSync(fd, buf, 0, buf.length, 0)
+          cwd = readCwdFromLine(buf.subarray(0, n).toString('utf8').split('\n', 1)[0])
+        } finally {
+          closeSync(fd)
+        }
+      }
+      if (cwd) updateStmt.run(cwd, Date.now(), source_file)
+      else unresolved.set(source_file, signature)
     } catch {}
   }
+  filesWithoutCwd.set(db, unresolved)
 }
 
 export function backfillHermesSourceFiles(db: Database.Database): void {

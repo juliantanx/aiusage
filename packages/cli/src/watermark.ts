@@ -3,6 +3,9 @@ import type { Tool } from '@aiusage/core'
 
 const CURRENT_GROK_PARSER_VERSION = 1
 const CURRENT_CODEBUDDY_PARSER_VERSION = 1
+const CURRENT_GEMINI_PARSER_VERSION = 1
+const CURRENT_CODEX_PARSER_VERSION = 1
+const CURRENT_ZED_PARSER_VERSION = 1
 /**
  * v1: model resolution prefers readable model metadata over unknown numeric
  * ids and keeps effort-qualified Gemini Pro names (issues #68, #69). Every
@@ -113,6 +116,9 @@ export interface WatermarkState {
   files: FileWatermarkData
   grokParserVersion?: number
   codebuddyParserVersion?: number
+  geminiParserVersion?: number
+  codexParserVersion?: number
+  zedParserVersion?: number
   antigravityParserVersion?: number
   codefuseParserVersion?: number
   claudeCodeParserVersion?: number
@@ -143,6 +149,9 @@ function defaultState(): WatermarkState {
     files: defaultFileData(),
     grokParserVersion: CURRENT_GROK_PARSER_VERSION,
     codebuddyParserVersion: CURRENT_CODEBUDDY_PARSER_VERSION,
+    geminiParserVersion: CURRENT_GEMINI_PARSER_VERSION,
+    codexParserVersion: CURRENT_CODEX_PARSER_VERSION,
+    zedParserVersion: CURRENT_ZED_PARSER_VERSION,
     antigravityParserVersion: CURRENT_ANTIGRAVITY_PARSER_VERSION,
     codefuseParserVersion: CURRENT_CODEFUSE_PARSER_VERSION,
     claudeCodeParserVersion: CURRENT_CLAUDE_CODE_PARSER_VERSION,
@@ -218,6 +227,9 @@ export class WatermarkManager {
           files: { ...defaultFileData(), ...(parsed.files ?? {}) },
           grokParserVersion: parsed.grokParserVersion,
           codebuddyParserVersion: parsed.codebuddyParserVersion,
+          geminiParserVersion: parsed.geminiParserVersion,
+          codexParserVersion: parsed.codexParserVersion,
+          zedParserVersion: parsed.zedParserVersion,
           antigravityParserVersion: parsed.antigravityParserVersion,
           codefuseParserVersion: parsed.codefuseParserVersion,
           claudeCodeParserVersion: parsed.claudeCodeParserVersion,
@@ -243,6 +255,18 @@ export class WatermarkManager {
       if ((state.grokParserVersion ?? 0) < CURRENT_GROK_PARSER_VERSION) {
         state.files.grok = {}
         state.grokParserVersion = CURRENT_GROK_PARSER_VERSION
+      }
+      if ((state.geminiParserVersion ?? 0) < CURRENT_GEMINI_PARSER_VERSION) {
+        state.files.gemini = {}
+        state.geminiParserVersion = CURRENT_GEMINI_PARSER_VERSION
+      }
+      if ((state.codexParserVersion ?? 0) < CURRENT_CODEX_PARSER_VERSION) {
+        state.files.codex = {}
+        state.codexParserVersion = CURRENT_CODEX_PARSER_VERSION
+      }
+      if ((state.zedParserVersion ?? 0) < CURRENT_ZED_PARSER_VERSION) {
+        state.zed = null
+        state.zedParserVersion = CURRENT_ZED_PARSER_VERSION
       }
       if ((state.codebuddyParserVersion ?? 0) < CURRENT_CODEBUDDY_PARSER_VERSION) {
         // v1: codebuddy parser now counts usage on function_call lines; reset so

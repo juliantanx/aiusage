@@ -37,6 +37,10 @@ export interface Translations {
   installLaunching: string
   installDone: string
   installFailed: string
+  launchFailed: string
+  installPrompt: string
+  installConfirm: string
+  cancel: string
   setupTitle: string
   setupChecking: string
   setupParsing: string
@@ -81,6 +85,10 @@ const en: Translations = {
   installLaunching: 'Starting dashboard...',
   installDone: 'Done! Opening...',
   installFailed: 'Installation failed',
+  launchFailed: 'Dashboard failed to start',
+  installPrompt: 'Install @juliantanx/aiusage globally?',
+  installConfirm: 'Install CLI',
+  cancel: 'Cancel',
   setupTitle: 'First Time Setup',
   setupChecking: 'Checking CLI...',
   setupParsing: 'Parsing usage logs...',
@@ -125,6 +133,10 @@ const zh: Translations = {
   installLaunching: '正在启动仪表盘...',
   installDone: '完成！正在打开...',
   installFailed: '安装失败',
+  launchFailed: '仪表盘启动失败',
+  installPrompt: '要全局安装 @juliantanx/aiusage 吗？',
+  installConfirm: '安装 CLI',
+  cancel: '取消',
   setupTitle: '首次配置',
   setupChecking: '检测 CLI...',
   setupParsing: '解析使用日志...',

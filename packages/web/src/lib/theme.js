@@ -28,6 +28,7 @@ export function initTheme() {
 
   const mq = window.matchMedia('(prefers-color-scheme: dark)')
 
+  /** @param {string} pref */
   function apply(pref) {
     const theme = pref === 'system' ? getSystemTheme() : pref
     document.documentElement.setAttribute('data-theme', theme)

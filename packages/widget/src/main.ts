@@ -1,6 +1,7 @@
 import { app, BrowserWindow, Tray, Menu, ipcMain, shell, nativeImage, dialog, screen, nativeTheme } from 'electron'
+import type { ChildProcess } from 'node:child_process'
 import { join } from 'node:path'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { createRequire } from 'node:module'
 import { EXCHANGE_RATE_SOURCE, fetchUsdCnyRate } from './currency'
@@ -22,7 +23,9 @@ import {
 const nodeRequire = createRequire(__filename)
 const Database = nodeRequire('better-sqlite3') as typeof import('better-sqlite3')
 
-const DB_PATH = join(homedir(), '.aiusage', 'cache.db')
+const AIUSAGE_DIR = join(homedir(), '.aiusage')
+const DB_PATH = join(AIUSAGE_DIR, 'cache.db')
+const PID_FILE = join(AIUSAGE_DIR, 'widget.pid')
 const PORT_FILE = join(homedir(), '.aiusage', '.serve-port')
 const FX_CACHE_FILE = join(homedir(), '.aiusage', 'widget-exchange-rate.json')
 const DASHBOARD_PORT = 3847
@@ -39,43 +42,60 @@ let positionRetryTimers: Array<ReturnType<typeof setTimeout>> = []
 let settings: WidgetSettings = loadSettings()
 let exchangeRate: ExchangeRateState = loadExchangeRateCache()
 let exchangeRatePromise: Promise<ExchangeRateState> | null = null
+let quitting = false
+let showOnReady = false
+let setupPromise: Promise<void> | null = null
+let dashboardAction: Promise<void> | null = null
+let dashboardProcess: ChildProcess | null = null
+let ownsPidFile = false
 
 app.setName('AIUsage Widget')
 
-// Prevent dock icon on macOS
-if (process.platform === 'darwin' && app.dock) {
-  app.dock.hide()
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  // Prevent dock icon on macOS
+  if (process.platform === 'darwin' && app.dock) app.dock.hide()
+
+  app.on('second-instance', () => {
+    if (app.isReady() && tray) showWindow()
+    else showOnReady = true
+  })
+
+  app.whenReady().then(() => {
+    const dbExists = existsSync(DB_PATH)
+
+    try {
+      mkdirSync(AIUSAGE_DIR, { recursive: true })
+      writeFileSync(PID_FILE, String(process.pid), 'utf-8')
+      ownsPidFile = true
+    } catch {}
+
+    applyTheme(settings.theme)
+    createTray()
+    const panelReady = createWindow()
+    startAutoRefresh()
+    void refreshExchangeRate()
+
+    if (!dbExists) {
+      setupPromise = panelReady.then(autoSetup).finally(() => { setupPromise = null })
+    } else if (showOnReady || shouldShowWindowOnLaunch(app.isPackaged)) {
+      showWindowWhenTrayReady()
+    }
+  })
 }
-
-app.whenReady().then(async () => {
-  const dbExists = existsSync(DB_PATH)
-
-  if (dbExists) {
-    db = new Database(DB_PATH, {
-      readonly: true,
-      nativeBinding: getWidgetNativeBindingPath(__dirname),
-    })
-  }
-
-  applyTheme(settings.theme)
-  createTray()
-  createWindow()
-  startAutoRefresh()
-  void refreshExchangeRate()
-
-  if (!dbExists) {
-    await autoSetup()
-  } else if (shouldShowWindowOnLaunch(app.isPackaged)) {
-    showWindowWhenTrayReady()
-  }
-})
 
 app.on('window-all-closed', () => {
   // Keep the app running in the tray — do not quit
 })
 
 app.on('before-quit', () => {
+  quitting = true
+  if (refreshTimer) clearInterval(refreshTimer)
   db?.close()
+  if (ownsPidFile) {
+    try { unlinkSync(PID_FILE) } catch {}
+  }
 })
 
 function applyTheme(theme: WidgetSettings['theme']): void {
@@ -96,14 +116,14 @@ function createTray(): void {
       { label: i18n.openDashboard, click: () => openDashboardAction() },
       { label: i18n.refresh, click: () => pushDataUpdate() },
       { type: 'separator' },
-      { label: i18n.quit, click: () => { app.exit(0) } },
+      { label: i18n.quit, click: () => app.quit() },
     ])
     tray!.popUpContextMenu(menu)
   })
 }
 
-function createWindow(): void {
-  win = new BrowserWindow({
+function createWindow(): Promise<void> {
+  const window = new BrowserWindow({
     width: WINDOW_WIDTH,
     height: DEFAULT_WINDOW_HEIGHT,
     show: false,
@@ -118,17 +138,26 @@ function createWindow(): void {
       nodeIntegration: false,
     },
   })
+  win = window
 
   const rendererPath = join(__dirname, 'renderer', 'index.html')
-  win.loadFile(rendererPath)
 
   if (shouldHideWindowOnBlur(app.isPackaged)) {
-    win.on('blur', () => win?.hide())
+    window.on('blur', () => window.hide())
   }
+  window.on('close', (event) => {
+    if (!shouldHideWindowOnClose(quitting)) return
+    event.preventDefault()
+    window.hide()
+  })
+  window.on('closed', () => { win = null })
+  return window.loadFile(rendererPath).catch((error) => console.error('Could not load widget panel:', error))
 }
 
 function showWindow(): void {
-  if (!win) return
+  if (quitting) return
+  if (!win || win.isDestroyed()) void createWindow()
+  if (!win || win.isDestroyed()) return
 
   positionWindowNearTray()
   win.show()
@@ -191,10 +220,10 @@ function toggleWindow(): void {
 }
 
 function pushDataUpdate(): void {
-  if (!win || !db) return
+  if (!win || win.isDestroyed()) return
   try {
-    const data = queryWidgetData(db, settings.rangeDays)
-    win.webContents.send('widget:data-update', data)
+    const data = getData()
+    if (data) win.webContents.send('widget:data-update', data)
   } catch {
     // DB may not be initialized yet; silently skip
   }
@@ -205,42 +234,33 @@ function startAutoRefresh(): void {
   refreshTimer = setInterval(() => pushDataUpdate(), settings.refreshIntervalSec * 1000)
 }
 
-async function openDashboardAction(): Promise<void> {
-  const port = getDashboardPort()
-  const reachable = await isDashboardReachable(port)
-  if (!reachable) {
-    // Show widget window so user can see install progress
+function openDashboardAction(): Promise<void> {
+  dashboardAction ??= openDashboard().finally(() => { dashboardAction = null })
+  return dashboardAction
+}
+
+async function openDashboard(): Promise<void> {
+  if (!await isDashboardReachable(getDashboardPort())) {
+    await setupPromise
     showWindow()
-    notifyRenderer('install:status', { phase: 'installing' })
-    const result = await launchDashboard()
-    if (result.success) {
-      notifyRenderer('install:status', { phase: 'done' })
-    }
-    if (!result.success) {
-      // CLI not found; attempt auto-install
+    if (!dashboardProcess && !await checkCliInstalled()) {
+      if (!await confirmCliInstall()) return
+      notifyRenderer('install:status', { phase: 'installing' })
       const installResult = await installAiusageCli()
       if (!installResult.success) {
         notifyRenderer('install:status', { phase: 'failed', error: installResult.error })
-        dialog.showErrorBox(
-          'Installation Failed',
-          `Could not install @juliantanx/aiusage automatically.\n\n${installResult.error ?? 'Unknown error'}\n\nTry manually:\n  npm install -g @juliantanx/aiusage`
-        )
         return
       }
-      notifyRenderer('install:status', { phase: 'launching' })
-      const retryResult = await launchDashboard()
-      if (!retryResult.success) {
-        notifyRenderer('install:status', { phase: 'failed', error: retryResult.error })
-        dialog.showErrorBox(
-          'Launch Failed',
-          'AIUsage was installed but the dashboard failed to start.\n\nTry running:\n  aiusage serve'
-        )
-        return
-      }
-      notifyRenderer('install:status', { phase: 'done' })
     }
+    notifyRenderer('install:status', { phase: 'launching' })
+    const result = await launchDashboard()
+    if (!result.success) {
+      notifyRenderer('install:status', { phase: 'launch-failed', error: result.error })
+      return
+    }
+    notifyRenderer('install:status', { phase: 'done' })
   }
-  shell.openExternal(`http://localhost:${getDashboardPort()}`)
+  await shell.openExternal(`http://localhost:${getDashboardPort()}`)
 }
 
 function notifyRenderer(channel: string, payload: Record<string, unknown>): void {
@@ -346,10 +366,26 @@ async function installAiusageCli(): Promise<{ success: boolean; error?: string }
 function checkCliInstalled(): Promise<boolean> {
   const { execFile } = nodeRequire('child_process') as typeof import('child_process')
   return new Promise((resolve) => {
-    execFile('aiusage', ['--version'], { timeout: 10_000, shell: true }, (err) => {
+    const command = process.platform === 'win32' ? 'where.exe aiusage' : 'command -v aiusage'
+    execFile(command, { timeout: 10_000, shell: true }, (err) => {
       resolve(!err)
     })
   })
+}
+
+async function confirmCliInstall(): Promise<boolean> {
+  const i18n = t(settings.locale)
+  const options = {
+    type: 'question' as const,
+    message: i18n.installPrompt,
+    buttons: [i18n.installConfirm, i18n.cancel],
+    defaultId: 1,
+    cancelId: 1,
+  }
+  const { response } = win && !win.isDestroyed()
+    ? await dialog.showMessageBox(win, options)
+    : await dialog.showMessageBox(options)
+  return response === 0
 }
 
 function runFirstParse(): Promise<{ success: boolean; error?: string }> {
@@ -366,15 +402,17 @@ function runFirstParse(): Promise<{ success: boolean; error?: string }> {
 }
 
 async function autoSetup(): Promise<void> {
-  // Show overlay
-  notifyRenderer('setup:status', { phase: 'checking' })
   showWindow()
+  notifyRenderer('setup:status', { phase: 'checking' })
 
   // Check if CLI is installed
   const cliFound = await checkCliInstalled()
 
   if (!cliFound) {
-    // Install CLI
+    if (!await confirmCliInstall()) {
+      notifyRenderer('setup:status', { phase: null })
+      return
+    }
     notifyRenderer('setup:status', { phase: 'installing' })
     const installResult = await installAiusageCli()
     if (!installResult.success) {
@@ -388,23 +426,22 @@ async function autoSetup(): Promise<void> {
   await runFirstParse()
   // Parse failure is not fatal — user may have no logs yet
 
-  // Open database if it now exists
-  if (existsSync(DB_PATH)) {
+  notifyRenderer('setup:status', { phase: 'done' })
+  pushDataUpdate()
+}
+
+function getData() {
+  if (!db && !quitting && existsSync(DB_PATH)) {
     db = new Database(DB_PATH, {
       readonly: true,
       nativeBinding: getWidgetNativeBindingPath(__dirname),
     })
   }
-
-  notifyRenderer('setup:status', { phase: 'done' })
-  pushDataUpdate()
+  return db && !quitting ? queryWidgetData(db, settings.rangeDays) : null
 }
 
 // IPC handlers
-ipcMain.handle('widget:get-data', () => {
-  if (!db) return null
-  return queryWidgetData(db)
-})
+ipcMain.handle('widget:get-data', getData)
 
 ipcMain.handle('widget:open-dashboard', async () => {
   await openDashboardAction()
@@ -423,6 +460,7 @@ ipcMain.handle('widget:save-settings', (_event, newSettings: WidgetSettings) => 
   saveSettings(settings)
   applyTheme(settings.theme)
   startAutoRefresh()
+  pushDataUpdate()
   return settings
 })
 
@@ -471,42 +509,33 @@ async function isDashboardReachable(port: number): Promise<boolean> {
 }
 
 async function launchDashboard(): Promise<{ success: boolean; error?: string }> {
+  if (await isDashboardReachable(getDashboardPort())) return { success: true }
   const { spawn } = nodeRequire('child_process') as typeof import('child_process')
+  let failure: string | undefined
 
-  return new Promise((resolve) => {
+  if (!dashboardProcess) {
     const child = spawn('aiusage', ['serve'], {
       detached: true,
       stdio: 'ignore',
       shell: true,
     })
-
-    let failed = false
-
-    child.on('error', () => { failed = true })
-
-    child.on('close', (code) => {
-      if (code !== 0) failed = true
+    dashboardProcess = child
+    child.once('error', (error) => {
+      failure = error.message
+      dashboardProcess = null
     })
-
+    child.once('exit', (code, signal) => {
+      failure = `aiusage serve exited (${signal ?? code})`
+      dashboardProcess = null
+    })
     child.unref()
+  }
 
-    let attempts = 0
-    const check = async () => {
-      if (failed) {
-        resolve({ success: false, error: 'aiusage command not found' })
-        return
-      }
-      if (await isDashboardReachable(getDashboardPort())) {
-        resolve({ success: true })
-        return
-      }
-      attempts++
-      if (attempts >= 25) {
-        resolve({ success: false, error: 'Server failed to start within 5 seconds' })
-        return
-      }
-      setTimeout(check, 200)
-    }
-    check()
-  })
+  const deadline = Date.now() + 30_000
+  do {
+    if (await isDashboardReachable(getDashboardPort())) return { success: true }
+    if (!dashboardProcess) return { success: false, error: failure ?? 'aiusage serve stopped' }
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  } while (Date.now() < deadline)
+  return { success: false, error: 'Dashboard did not respond within 30 seconds' }
 }

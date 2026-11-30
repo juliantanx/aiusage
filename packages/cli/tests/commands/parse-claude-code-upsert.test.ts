@@ -71,6 +71,15 @@ describe('runParse with Claude Code logs (#89)', () => {
     return filePath
   }
 
+  it('uses the cwd of a later assistant line when the log starts with mode metadata', async () => {
+    writeLog('cwd.jsonl', [
+      JSON.stringify({ type: 'mode' }),
+      line('m-cwd', { type: 'text', text: 'hello' }, '2026-10-02T05:00:00Z'),
+    ])
+    await runParse(db, 'claude-code')
+    expect(records()).toEqual([expect.objectContaining({ cwd: '/work/project' })])
+  })
+
   function toolCalls(): Array<{ id: string; record_id: string; name: string; ts: number; call_index: number }> {
     return db.prepare('SELECT id, record_id, name, ts, call_index FROM tool_calls ORDER BY ts, name').all() as Array<{ id: string; record_id: string; name: string; ts: number; call_index: number }>
   }

@@ -3,6 +3,8 @@ import type { SyncRecord } from '@aiusage/core'
 import { UNKNOWN_DEVICE_INSTANCE_ID } from './records.js'
 import { getNamespaceVerdicts, hasClaim, nextSyncTick, recordNamespaceVerdict, releaseClaim, UNKNOWN_NAMESPACE_VERDICT } from './sync-claims.js'
 
+const syncedRecordUpserts = new WeakMap<Database.Database, Database.Statement>()
+
 /**
  * Upsert a pulled record. A new row starts *unresolved* (`unclaimed_since =
  * tick`, the sync clock tick of the pull, see `nextSyncTick`): no target
@@ -16,39 +18,44 @@ import { getNamespaceVerdicts, hasClaim, nextSyncTick, recordNamespaceVerdict, r
 export function insertSyncedRecord(db: Database.Database, record: SyncRecord, tick: number = nextSyncTick(db)): boolean {
   // Only replace if the incoming record is newer than what we already have.
   // Without this check, a stale remote record could silently overwrite a newer one.
-  const result = db.prepare(`
-    INSERT INTO synced_records (
-      id, ts, tool, model, provider, input_tokens, output_tokens,
-      cache_read_tokens, cache_write_tokens, thinking_tokens,
-      cost, cost_source, session_key, device, device_instance_id, platform, updated_at,
-      source_file, cwd, unclaimed_since
-    ) VALUES (
-      @id, @ts, @tool, @model, @provider, @inputTokens, @outputTokens,
-      @cacheReadTokens, @cacheWriteTokens, @thinkingTokens,
-      @cost, @costSource, @sessionKey, @device, @deviceInstanceId, @platform, @updatedAt,
-      @sourceFile, @cwd, @tick
-    )
-    ON CONFLICT(id) DO UPDATE SET
-      ts = excluded.ts,
-      tool = excluded.tool,
-      model = excluded.model,
-      provider = excluded.provider,
-      input_tokens = excluded.input_tokens,
-      output_tokens = excluded.output_tokens,
-      cache_read_tokens = excluded.cache_read_tokens,
-      cache_write_tokens = excluded.cache_write_tokens,
-      thinking_tokens = excluded.thinking_tokens,
-      cost = excluded.cost,
-      cost_source = excluded.cost_source,
-      session_key = excluded.session_key,
-      device = excluded.device,
-      device_instance_id = excluded.device_instance_id,
-      platform = excluded.platform,
-      updated_at = excluded.updated_at,
-      source_file = excluded.source_file,
-      cwd = excluded.cwd
-    WHERE excluded.updated_at > synced_records.updated_at
-  `).run({
+  let upsert = syncedRecordUpserts.get(db)
+  if (!upsert) {
+    upsert = db.prepare(`
+      INSERT INTO synced_records (
+        id, ts, tool, model, provider, input_tokens, output_tokens,
+        cache_read_tokens, cache_write_tokens, thinking_tokens,
+        cost, cost_source, session_key, device, device_instance_id, platform, updated_at,
+        source_file, cwd, unclaimed_since
+      ) VALUES (
+        @id, @ts, @tool, @model, @provider, @inputTokens, @outputTokens,
+        @cacheReadTokens, @cacheWriteTokens, @thinkingTokens,
+        @cost, @costSource, @sessionKey, @device, @deviceInstanceId, @platform, @updatedAt,
+        @sourceFile, @cwd, @tick
+      )
+      ON CONFLICT(id) DO UPDATE SET
+        ts = excluded.ts,
+        tool = excluded.tool,
+        model = excluded.model,
+        provider = excluded.provider,
+        input_tokens = excluded.input_tokens,
+        output_tokens = excluded.output_tokens,
+        cache_read_tokens = excluded.cache_read_tokens,
+        cache_write_tokens = excluded.cache_write_tokens,
+        thinking_tokens = excluded.thinking_tokens,
+        cost = excluded.cost,
+        cost_source = excluded.cost_source,
+        session_key = excluded.session_key,
+        device = excluded.device,
+        device_instance_id = excluded.device_instance_id,
+        platform = excluded.platform,
+        updated_at = excluded.updated_at,
+        source_file = excluded.source_file,
+        cwd = excluded.cwd
+      WHERE excluded.updated_at > synced_records.updated_at
+    `)
+    syncedRecordUpserts.set(db, upsert)
+  }
+  const result = upsert.run({
     id: record.id,
     ts: record.ts,
     tool: record.tool,

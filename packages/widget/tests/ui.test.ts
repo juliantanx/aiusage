@@ -21,9 +21,9 @@ describe('widget UI helpers', () => {
     expect(shouldHideWindowOnBlur(true)).toBe(true)
   })
 
-  it('hides the window on close in both development and packaged modes', () => {
+  it('hides the window on close unless the app is quitting', () => {
     expect(shouldHideWindowOnClose(false)).toBe(true)
-    expect(shouldHideWindowOnClose(true)).toBe(true)
+    expect(shouldHideWindowOnClose(true)).toBe(false)
   })
 
   it('keeps a tray-positioned window within the visible display bounds', () => {

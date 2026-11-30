@@ -2,9 +2,11 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import Database from 'better-sqlite3'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { generateSyncRecordId } from '@aiusage/core'
 import { AIUSAGE_DIR } from '../../src/config.js'
 import { initializeDatabase } from '../../src/db/index.js'
+import { getRecordById, insertRecord } from '../../src/db/records.js'
 import { runParse } from '../../src/commands/parse.js'
 import { loadPricingRuntime, setUserPrice } from '../../src/pricing-registry.js'
 
@@ -138,6 +140,44 @@ describe('Codex reasoning tokens through runParse', () => {
     // The all-reasoning turn: 2k input, 1k cached, 64 reasoning tokens.
     expect(parsed[2].cost).toBeCloseTo(0.004 + 0.0002 + 0.00064, 12)
     expect(parsed[0].cost_source).toBe('pricing')
+  })
+
+  it('removes previously counted repeat and context-only events, including their synced copies', async () => {
+    const rollout = join(codexSessions, '2026', '10', '01', 'rollout-repeat.jsonl')
+    const tokenCount = (total: number, input: number, output: number) => JSON.stringify({
+      type: 'event_msg',
+      timestamp: '2026-10-01T08:00:00Z',
+      payload: { type: 'token_count', info: {
+        last_token_usage: { input_tokens: input, output_tokens: output, total_tokens: input + output },
+        total_token_usage: { total_tokens: total },
+      } },
+    }) + '\n'
+    const first = tokenCount(100, 90, 10)
+    const compaction = tokenCount(100, 0, 0)
+    writeFileSync(rollout, first)
+    await runParse(db, 'codex')
+    const stored = getRecordById(db, rows(db, 'codex')[0].id)!
+
+    const orphanCall = '{"type":"response_item","timestamp":"2026-10-01T08:00:01Z","payload":{"type":"function_call","name":"Read"}}\n'
+    appendFileSync(rollout, orphanCall + compaction + first)
+    const skippedOffset = Buffer.byteLength(first + orphanCall + compaction)
+    insertRecord(db, { ...stored, id: 'legacy-repeat', lineOffset: skippedOffset })
+    insertRecord(db, { ...stored, id: 'legacy-empty', lineOffset: Buffer.byteLength(first + orphanCall), inputTokens: 0, outputTokens: 0 })
+    const mark = JSON.parse(readFileSync(watermarkPath, 'utf8'))
+    delete mark.codexParserVersion
+    writeFileSync(watermarkPath, JSON.stringify(mark))
+
+    expect((await runParse(db, 'codex')).errors).toEqual([])
+    expect(rows(db, 'codex').map(row => row.id)).toEqual([stored.id])
+    expect(db.prepare("SELECT record_id, tool FROM tool_calls WHERE name = 'Read'").all()).toEqual([{ record_id: null, tool: 'codex' }])
+    expect(db.prepare('SELECT wire_id FROM sync_retired_wire_ids').pluck().all())
+      .toContain(generateSyncRecordId(stored.deviceInstanceId, rollout, skippedOffset))
+
+    // The parser rebuilds state before the watermark. Identical per-request
+    // amounts with a higher cumulative total still count as a real request.
+    appendFileSync(rollout, first + tokenCount(200, 90, 10))
+    expect(await runParse(db, 'codex')).toMatchObject({ parsedCount: 1, errors: [] })
+    expect(rows(db, 'codex')).toHaveLength(2)
   })
 
   it('migration v16 leaves stored Codex rows equal to a fresh parse of the same logs', async () => {

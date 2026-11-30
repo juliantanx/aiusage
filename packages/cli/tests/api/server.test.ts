@@ -1131,6 +1131,22 @@ describe('Tool calls API', () => {
     expect(bashRow).toBeDefined()
     expect(bashRow.count).toBe(2) // both orphans
   })
+
+  it('uses the record timestamp for linked calls and the call timestamp for orphans', async () => {
+    const today = new Date()
+    const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1).getTime()
+    insertTestRecord(db, { id: 'recent', ts: today.getTime() })
+    insertTestRecord(db, { id: 'old', ts: yesterday })
+    const put = db.prepare('INSERT INTO tool_calls (id, record_id, tool, name, ts) VALUES (?, ?, ?, ?, ?)')
+    put.run('tc1', 'recent', null, 'mcp__server__linked', yesterday)
+    put.run('tc2', 'old', null, 'mcp__server__old', today.getTime())
+    put.run('tc3', null, 'claude-code', 'mcp__server__orphan', today.getTime())
+    const response = await fetch(`${baseUrl}/api/tool-calls?range=day&toolType=mcp`)
+    const calls = await response.json()
+    expect(calls.toolCalls.map((call: { name: string }) => call.name).sort()).toEqual(['mcp__server__linked', 'mcp__server__orphan'])
+    const summary = await fetch(`${baseUrl}/api/summary?range=day`).then(res => res.json())
+    expect(summary.topMcpServers).toEqual([{ server: 'server', count: 2 }])
+  })
 })
 
 describe('Sync API', () => {

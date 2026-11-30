@@ -325,23 +325,25 @@ export class SyncOrchestrator {
         collect: false,
         visit: (path, records) => {
           this.options.onProgress?.({ phase: 'pulling', currentPath: path, completedFiles: completed, totalFiles, pulledCount: totalPulled })
-          for (const record of records) {
-            // Only records that belong to the namespace they were read from are
-            // trusted. Anything else is a pre-fix echo whose authoritative copy
-            // lives elsewhere (or is our own local row).
-            if (classifyPulledRecord(record, owner, own)) {
-              totalIgnored++
-              continue
+          this.db.transaction(() => {
+            for (const record of records) {
+              // Only records that belong to the namespace they were read from are
+              // trusted. Anything else is a pre-fix echo whose authoritative copy
+              // lives elsewhere (or is our own local row).
+              if (classifyPulledRecord(record, owner, own)) {
+                totalIgnored++
+                continue
+              }
+              // Lines written before the origin device had an id belong to the
+              // namespace owner; storing them as 'unknown' would surface a phantom
+              // device.
+              if (!record.deviceInstanceId || record.deviceInstanceId === UNKNOWN_DEVICE_INSTANCE_ID) {
+                record.deviceInstanceId = owner
+              }
+              plan.ids.add(record.id)
+              if (insertSyncedRecord(this.db, record, tick)) totalPulled++
             }
-            // Lines written before the origin device had an id belong to the
-            // namespace owner; storing them as 'unknown' would surface a phantom
-            // device.
-            if (!record.deviceInstanceId || record.deviceInstanceId === UNKNOWN_DEVICE_INSTANCE_ID) {
-              record.deviceInstanceId = owner
-            }
-            plan.ids.add(record.id)
-            if (insertSyncedRecord(this.db, record, tick)) totalPulled++
-          }
+          })()
           completed++
           this.options.onProgress?.({ phase: 'pulling', currentPath: path, completedFiles: completed, totalFiles, pulledCount: totalPulled })
         },

@@ -54,6 +54,8 @@ const RECORD_CHANGED = [
   ...KEPT_WHEN_EMPTY_COLUMNS.map(c => `(excluded.${c} != '' AND records.${c} IS NOT excluded.${c})`),
 ].join('\n        OR ')
 
+const recordUpserts = new WeakMap<Database.Database, Database.Statement>()
+
 /**
  * Write a parsed record, updating the row in place when its id already exists.
  *
@@ -70,32 +72,37 @@ const RECORD_CHANGED = [
  * below those values, whatever the caller's clock says.
  */
 export function insertRecord(db: Database.Database, record: StatsRecord): void {
-  db.prepare(`
-    INSERT INTO records (
-      id, ts, ingested_at, synced_at, updated_at, line_offset,
-      tool, model, provider, input_tokens, output_tokens,
-      cache_read_tokens, cache_write_tokens, thinking_tokens,
-      cost, cost_source, session_id, source_file, cwd, device, device_instance_id, platform, origin
-    ) VALUES (
-      @id, @ts, @ingestedAt, @syncedAt, @updatedAt, @lineOffset,
-      @tool, @model, @provider, @inputTokens, @outputTokens,
-      @cacheReadTokens, @cacheWriteTokens, @thinkingTokens,
-      @cost, @costSource, @sessionId, @sourceFile, @cwd, @device, @deviceInstanceId, @platform, @origin
-    )
-    ON CONFLICT(id) DO UPDATE SET
-      ${OVERWRITTEN_COLUMNS.map(c => `${c} = excluded.${c}`).join(',\n      ')},
-      ${KEPT_WHEN_EMPTY_COLUMNS.map(c => `${c} = CASE WHEN excluded.${c} != '' THEN excluded.${c} ELSE records.${c} END`).join(',\n      ')},
-      updated_at = CASE
-        WHEN ${RECORD_CHANGED}
-        THEN MAX(
-          excluded.updated_at,
-          records.updated_at + 1,
-          COALESCE(records.synced_at, 0) + 1,
-          COALESCE((SELECT MAX(s.synced_at) FROM sync_record_state s WHERE s.record_id = records.id), 0) + 1
-        )
-        ELSE records.updated_at
-      END
-  `).run({
+  let upsert = recordUpserts.get(db)
+  if (!upsert) {
+    upsert = db.prepare(`
+      INSERT INTO records (
+        id, ts, ingested_at, synced_at, updated_at, line_offset,
+        tool, model, provider, input_tokens, output_tokens,
+        cache_read_tokens, cache_write_tokens, thinking_tokens,
+        cost, cost_source, session_id, source_file, cwd, device, device_instance_id, platform, origin
+      ) VALUES (
+        @id, @ts, @ingestedAt, @syncedAt, @updatedAt, @lineOffset,
+        @tool, @model, @provider, @inputTokens, @outputTokens,
+        @cacheReadTokens, @cacheWriteTokens, @thinkingTokens,
+        @cost, @costSource, @sessionId, @sourceFile, @cwd, @device, @deviceInstanceId, @platform, @origin
+      )
+      ON CONFLICT(id) DO UPDATE SET
+        ${OVERWRITTEN_COLUMNS.map(c => `${c} = excluded.${c}`).join(',\n      ')},
+        ${KEPT_WHEN_EMPTY_COLUMNS.map(c => `${c} = CASE WHEN excluded.${c} != '' THEN excluded.${c} ELSE records.${c} END`).join(',\n      ')},
+        updated_at = CASE
+          WHEN ${RECORD_CHANGED}
+          THEN MAX(
+            excluded.updated_at,
+            records.updated_at + 1,
+            COALESCE(records.synced_at, 0) + 1,
+            COALESCE((SELECT MAX(s.synced_at) FROM sync_record_state s WHERE s.record_id = records.id), 0) + 1
+          )
+          ELSE records.updated_at
+        END
+    `)
+    recordUpserts.set(db, upsert)
+  }
+  upsert.run({
     id: record.id,
     ts: record.ts,
     ingestedAt: record.ingestedAt,

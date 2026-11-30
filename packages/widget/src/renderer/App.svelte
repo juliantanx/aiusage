@@ -51,6 +51,7 @@
   let panelEl: HTMLDivElement
   let lastReportedHeight = 0
   let installPhase: string | null = null
+  let installStatusTimer: ReturnType<typeof setTimeout> | undefined
   let installError: string | null = null
   let isSetup = false
 
@@ -95,8 +96,6 @@
 
   async function saveSettings(e: CustomEvent<WidgetSettings>) {
     settings = await (window as any).widget.saveSettings(e.detail)
-    // Re-fetch data since rangeDays may have changed
-    refresh()
   }
 
   function reportWindowHeight() {
@@ -117,20 +116,20 @@
       data = d
       loading = false
     })
+    function updateInstallStatus(status: { phase: string | null; error?: string }, setup: boolean) {
+      clearTimeout(installStatusTimer)
+      isSetup = setup && status.phase !== null
+      installPhase = status.phase
+      installError = status.error ?? null
+      if (status.phase === 'done' || status.phase === 'failed' || status.phase === 'launch-failed') {
+        installStatusTimer = setTimeout(() => { installPhase = null; installError = null; isSetup = false }, 3000)
+      }
+    }
     ;(window as any).widget.onInstallStatus((status: { phase: string; error?: string }) => {
-      installPhase = status.phase
-      installError = status.error ?? null
-      if (status.phase === 'done' || status.phase === 'failed') {
-        setTimeout(() => { installPhase = null; installError = null }, 3000)
-      }
+      updateInstallStatus(status, false)
     })
-    ;(window as any).widget.onSetupStatus((status: { phase: string; error?: string }) => {
-      isSetup = true
-      installPhase = status.phase
-      installError = status.error ?? null
-      if (status.phase === 'done' || status.phase === 'failed') {
-        setTimeout(() => { installPhase = null; installError = null; isSetup = false }, 3000)
-      }
+    ;(window as any).widget.onSetupStatus((status: { phase: string | null; error?: string }) => {
+      updateInstallStatus(status, true)
     })
 
     const resizeObserver = new ResizeObserver(() => reportWindowHeight())
@@ -161,14 +160,15 @@
     : installPhase === 'launching' ? i18n.installLaunching
     : installPhase === 'done' ? (isSetup ? i18n.setupDone : i18n.installDone)
     : installPhase === 'failed' ? (isSetup ? i18n.setupFailed : i18n.installFailed)
+    : installPhase === 'launch-failed' ? i18n.launchFailed
     : i18n.installPreparing
 </script>
 
 <div class="panel" class:loading bind:this={panelEl}>
   {#if installPhase}
-    <div class="install-overlay" class:failed={installPhase === 'failed'} class:done={installPhase === 'done'}>
+    <div class="install-overlay" class:failed={installPhase === 'failed' || installPhase === 'launch-failed'} class:done={installPhase === 'done'}>
       <div class="install-content">
-        <div class="install-spinner" class:hidden={installPhase === 'done' || installPhase === 'failed'}></div>
+        <div class="install-spinner" class:hidden={installPhase === 'done' || installPhase === 'failed' || installPhase === 'launch-failed'}></div>
         <div class="install-title">{isSetup ? i18n.setupTitle : i18n.installTitle}</div>
         <div class="install-message">{installMessage}</div>
         {#if installError}

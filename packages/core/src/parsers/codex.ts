@@ -13,6 +13,7 @@ export class CodexParser implements Parser {
   readonly tool: Tool = 'codex'
   private pendingToolCalls: PendingToolCall[] = []
   private currentModel: string | null = null
+  private previousUsage: { total: number; delta: string } | undefined
 
   parseLine(line: string, context: ParseContext): ParseResult | null {
     let parsed: any
@@ -76,6 +77,18 @@ export class CodexParser implements Parser {
     const outputTokens = Math.max(0, (usage.output_tokens ?? 0) - thinkingTokens)
     const cacheWriteTokens = 0 // Codex doesn't provide this
 
+    const cumulative = payload.total_token_usage ?? payload.info?.total_token_usage
+    const total = cumulative?.total_tokens
+    const delta = [inputTokens, outputTokens, cacheReadTokens, thinkingTokens].join(':')
+    const duplicate = Number.isFinite(total) && total === this.previousUsage?.total && delta === this.previousUsage?.delta
+    const empty = inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && thinkingTokens === 0
+    // Context-only notifications can leave the cumulative total unchanged.
+    // Leave the last real usage in place so a repeat after one is still detected.
+    if (!empty || (Number.isFinite(total) && total !== this.previousUsage?.total)) {
+      this.previousUsage = Number.isFinite(total) ? { total, delta } : undefined
+    }
+    if (duplicate || empty) return { record: null, toolCalls: [], discardedUsage: true }
+
     const cost = model === 'unknown' ? 0 : calculateCost(model, {
       inputTokens,
       outputTokens,
@@ -128,12 +141,15 @@ export class CodexParser implements Parser {
   }
 
   finalize(): ParseResult[] {
+    this.currentModel = null
+    this.previousUsage = undefined
     // Handle orphan tool calls (no subsequent token_count)
     if (this.pendingToolCalls.length === 0) return []
 
     const toolCalls: ToolCallRecord[] = this.pendingToolCalls.map((tc, callIndex) => ({
       id: generateOrphanToolCallId(this.tool, tc.name, tc.ts, callIndex),
       recordId: null,
+      tool: this.tool,
       name: tc.name,
       ts: tc.ts,
       callIndex,
