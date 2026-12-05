@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import http from 'node:http'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
@@ -64,7 +64,7 @@ describe('sessions endpoints', () => {
     dir = mkdtempSync(join(tmpdir(), 'aiusage-sessions-endpoints-'))
     db = new Database(join(dir, 'cache.db'))
     initializeDatabase(db)
-    server = createApiServer(db)
+    server = createApiServer(db, { hermesTpsPath: join(dir, 'hermes-tps.jsonl') })
     await new Promise<void>((resolve) => {
       server.listen(0, '127.0.0.1', () => {
         const address = server.address() as any
@@ -84,6 +84,35 @@ describe('sessions endpoints', () => {
     const res = await fetch(`${baseUrl}${path}`)
     return { status: res.status, body: await res.json() }
   }
+
+  it('reports measured Hermes TPS using matching calls only', async () => {
+    insertRecord(db, { tool: 'hermes', output_tokens: 900 })
+    insertRecord(db, { id: 'legacy', session_id: 'legacy', tool: 'hermes', output_tokens: 500 })
+    insertRecord(db, { id: 'other', session_id: 'other' })
+    insertRecord(db, { id: 'remote', session_id: 'remote', tool: 'hermes' })
+    db.prepare("UPDATE records SET origin = 'synced' WHERE id = 'remote'").run()
+    const call = (api_request_id: string, session_id: string, api_duration: number, output_tokens: number) =>
+      JSON.stringify({ api_request_id, session_id, api_duration, usage: { output_tokens } })
+    writeFileSync(join(dir, 'hermes-tps.jsonl'), [
+      call('r1', 's1', 2, 80),
+      call('r2', 's1', 6, 120),
+      call('r2', 's1', 6, 120),
+      call('invalid', 's1', -4, 200),
+      call('other-tool', 'other', 1, 100),
+      call('remote', 'remote', 1, 100),
+      '{',
+    ].join('\n'))
+
+    const { status, body } = await getJson('/api/sessions?range=all')
+    expect(status).toBe(200)
+    expect(body.sessions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sessionId: 's1', hermesTps: 25 }),
+      expect.objectContaining({ sessionId: 'legacy', hermesTps: null }),
+      expect.objectContaining({ sessionId: 'remote', hermesTps: null }),
+    ]))
+    expect(body.sessions.find((row: { sessionId: string }) => row.sessionId === 'other'))
+      .not.toHaveProperty('hermesTps')
+  })
 
   describe('GET /api/sessions totals (#94)', () => {
     it('counts each record once however many tool calls it has', async () => {
