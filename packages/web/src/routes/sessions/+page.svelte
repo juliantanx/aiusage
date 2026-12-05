@@ -105,6 +105,7 @@
           <th>{$t('sessions.toolCalls')}</th>
           <th>{$t('sessions.input')}</th>
           <th>{$t('sessions.output')}</th>
+          <th title={$t('sessions.tpsHint')}>TPS</th>
           <th>{$t('sessions.cost')}</th>
         </tr>
       </thead>
@@ -120,6 +121,7 @@
             <td class="mono">{session.toolCallCount ?? 0}</td>
             <td class="mono green">{formatTokens(session.inputTokens)}</td>
             <td class="mono blue">{formatTokens(session.outputTokens)}</td>
+            <td class="mono">{session.hermesTps?.toFixed(1) ?? '—'}</td>
             <td class="mono accent">{formatCost(session.cost)}</td>
           </tr>
         {/each}

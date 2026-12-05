@@ -1,0 +1,6 @@
+name: aiusage-hermes-tps
+version: 0.1.0
+description: Capture per-request output tokens and model-call duration to .aiusage/hermes-tps.ndjson for local TPS calculation.
+author: AIUsage
+provides_hooks:
+  - post_api_request

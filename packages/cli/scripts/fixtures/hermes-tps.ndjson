@@ -1,0 +1,4 @@
+{"api_request_id":"preview-call-a","session_id":"hermes-measured","api_duration":2,"usage":{"output_tokens":80}}
+{"api_request_id":"preview-call-b","session_id":"hermes-measured","api_duration":6,"usage":{"output_tokens":120}}
+{"api_request_id":"preview-call-b","session_id":"hermes-measured","api_duration":6,"usage":{"output_tokens":120}}
+{"api_request_id":"preview-call-remote","session_id":"hermes-synced","api_duration":1,"usage":{"output_tokens":100}}
