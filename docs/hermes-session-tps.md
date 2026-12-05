@@ -4,11 +4,18 @@ The Sessions table shows output tokens per API second for measured local Hermes 
 
 ## Opt in
 
-Use [the example observer](../examples/hermes-tps/observer.py) from an approved integration in your Hermes deployment. It is a Python helper for a successful API completion callback. Capture `time.monotonic()` immediately before the API request and again when the full response has arrived, before executing any tools. Call `record_success` with those two timestamps, the actual output-token count from response usage, a unique API request ID, and the Hermes session ID that AIUsage imports. Skip calls that fail or lack output usage. Use the existing integration and approval process for your deployment.
+1. Run AIUsage on the machine that runs Hermes so its `.aiusage` directory exists in the user's home. Copy the [example Hermes plugin directory](../examples/hermes-tps/aiusage-hermes-tps/) into the `plugins` directory of the Hermes profile that runs the sessions. Keep the directory name `aiusage-hermes-tps` and both files together. AIUsage does not install or enable the plugin automatically.
+2. Enable the plugin in that profile:
 
-The optional NDJSON file contains only `api_request_id`, `session_id`, `api_duration` in seconds, and `usage.output_tokens`. AIUsage keeps the first valid line for each request ID and skips malformed lines and invalid measurements. Keep the file private and rotate it as needed. The server reads the current file when returning a page with local Hermes sessions.
+   ```sh
+   hermes plugins enable aiusage-hermes-tps
+   ```
 
-Set `hermesTpsPath` in the local AIUsage `config.json` to the absolute NDJSON path, or override it for one launch with `aiusage serve --hermes-tps-path /absolute/path/to/hermes-tps.ndjson`. Restart the server after changing the configured path. The measurement file stays local, and synced sessions have no measured TPS.
+   The plugin uses Hermes' `post_api_request` hook and creates `.aiusage/hermes-tps.ndjson` in the user's home after the first successful call with timing and output usage. It records only `api_request_id`, `session_id`, `api_duration` in seconds, and `usage.output_tokens`—not prompts, responses, or credentials.
+3. Set `hermesTpsPath` in the local AIUsage `config.json` to the absolute path of that file, or start the dashboard with `aiusage serve --hermes-tps-path /absolute/path/to/hermes-tps.ndjson`. Restart the dashboard after changing the path.
+4. Send a new message in Hermes. After the session is imported, check its row on the local **Sessions** page. Calls made before the plugin was enabled are not backfilled, even if a session later gets measurements for newer calls.
+
+AIUsage keeps the first valid sample for each request ID. Keep the NDJSON file private and rotate it as needed. The file is not synced, so remote session rows do not have measured TPS. To stop collecting, run `hermes plugins disable aiusage-hermes-tps` in the same profile.
 
 ## Synthetic preview
 
