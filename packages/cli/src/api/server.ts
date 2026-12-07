@@ -11,6 +11,7 @@ import { JsonFileError } from '../json-file.js'
 import { GitHubAuthError } from '../github/errors.js'
 import { deleteGitHubCredentials, saveGitHubCredentials } from '../github/credentials.js'
 import { browserProtocol, isTrustedApiRequest } from './trust.js'
+import { sessionTps } from '../session-tps.js'
 import { credentialStatus, publicSyncConfig, setSyncCredentials } from './credential-settings.js'
 import { createGitHubDeviceSessions } from '../github/device-sessions.js'
 import { safeGitHubError, validateRepo } from '../github/auth.js'
@@ -1174,11 +1175,13 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
                  SUM(cache_write_tokens) AS cacheWriteTokens,
                  SUM(thinking_tokens) AS thinkingTokens,
                  SUM(cost) AS cost,
-                 COUNT(*) AS recordCount
+                 COUNT(*) AS recordCount,
+                 COUNT(DISTINCT tool) = 1
+                   AND COUNT(CASE WHEN origin = 'local' AND device_instance_id = @tpsDevice THEN 1 END) = COUNT(*) AS localTps
           FROM records
           WHERE session_id = @sessionId ${toolClause} ${deviceClause}
           GROUP BY session_id
-        `).get(filterParams) as any
+        `).get({ ...filterParams, tpsDevice: options?.currentDeviceInstanceId ?? null }) as any
 
         // Models in order of first use; `tool` and `model` stay single values (the first used)
         const modelRows = db.prepare(`
@@ -1188,12 +1191,14 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
           GROUP BY tool, model
           ORDER BY MIN(ts) ASC, MIN(rowid) ASC
         `).all(filterParams) as any[]
+        const { localTps, ...sessionTotals } = totals ?? {}
         const meta = totals && {
           sessionId: totals.sessionId,
           tool: modelRows[0]?.tool,
           model: modelRows[0]?.model,
           models: [...new Set(modelRows.map(r => r.model))],
-          ...totals,
+          ...sessionTotals,
+          tps: sessionTps(db, options?.currentDeviceInstanceId, modelRows[0]?.tool, sessionId, Boolean(localTps)),
         }
 
         // Fetch cwd from the first record that has one
@@ -1317,7 +1322,7 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
         // a record once per tool call. Tool calls are then counted for the page's sessions only.
         const recordFilter = `${dr.where} ${df.localOnly ? LOCAL_ONLY_FILTER : ''} ${tf.where}`
         const sessions = db.prepare(`
-          SELECT s.sessionId, s.tool, s.model, s.ts, s.duration,
+          SELECT s.sessionId, s.tool, s.model, s.ts, s.duration, s.localTps,
                  s.inputTokens, s.outputTokens, s.cacheReadTokens, s.cacheWriteTokens, s.cost,
                  (
                    SELECT COUNT(*)
@@ -1329,6 +1334,8 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
             SELECT r.session_id AS sessionId,
                    r.tool,
                    r.model,
+                   COUNT(DISTINCT r.tool) = 1
+                     AND COUNT(CASE WHEN r.${LOCAL_RECORDS_WHERE} AND r.device_instance_id = @tpsDevice THEN 1 END) = COUNT(*) AS localTps,
                    MIN(r.ts) AS ts,
                    MAX(r.ts) - MIN(r.ts) AS duration,
                    SUM(r.input_tokens) AS inputTokens,
@@ -1343,10 +1350,13 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
             LIMIT @limit OFFSET @offset
           ) s
           ORDER BY s.ts DESC, s.sessionId ASC
-        `).all({ ...params, limit: pageSize, offset }) as any[]
+        `).all({ ...params, limit: pageSize, offset, tpsDevice: options?.currentDeviceInstanceId ?? null }) as any[]
 
         json(res, {
-          sessions,
+          sessions: sessions.map(({ localTps, ...session }) => ({
+            ...session,
+            tps: sessionTps(db, options?.currentDeviceInstanceId, session.tool, session.sessionId, Boolean(localTps)),
+          })),
           total: totalRow.total,
           page,
           pageSize,

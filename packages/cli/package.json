@@ -38,6 +38,7 @@
   },
   "files": [
     "dist",
+    "LICENSE.cc-switch",
     "README.md"
   ],
   "scripts": {

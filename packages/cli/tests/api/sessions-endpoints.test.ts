@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { createApiServer } from '../../src/api/server.js'
+import { replaceSessionTps, startSessionTps } from '../../src/session-tps.js'
 import { initializeDatabase } from '../../src/db/index.js'
 
 const BASE_TS = 1715683200000
@@ -64,7 +65,7 @@ describe('sessions endpoints', () => {
     dir = mkdtempSync(join(tmpdir(), 'aiusage-sessions-endpoints-'))
     db = new Database(join(dir, 'cache.db'))
     initializeDatabase(db)
-    server = createApiServer(db)
+    server = createApiServer(db, { currentDeviceInstanceId: 'local-uuid-0000' })
     await new Promise<void>((resolve) => {
       server.listen(0, '127.0.0.1', () => {
         const address = server.address() as any
@@ -84,6 +85,35 @@ describe('sessions endpoints', () => {
     const res = await fetch(`${baseUrl}${path}`)
     return { status: res.status, body: await res.json() }
   }
+
+  it('reports weighted TPS only for an exact local session on the current device', async () => {
+    const device = 'local-uuid-0000'
+    const file = '/tmp/s1.jsonl'
+    startSessionTps(db, device, BASE_TS)
+    insertRecord(db, { output_tokens: 900 })
+    insertRecord(db, { id: 'zero', session_id: 'zero', tool: 'kimi' })
+    insertRecord(db, { id: 'legacy', session_id: 'legacy', tool: 'hermes', output_tokens: 500 })
+    insertRecord(db, { id: 'other', session_id: 'other', device_instance_id: 'other-device' })
+    insertRecord(db, { id: 'remote', session_id: 'remote' })
+    db.prepare("UPDATE records SET origin = 'synced' WHERE id = 'remote'").run()
+    const first = { requestKey: 'a', latencyMs: 2000, outputTokens: 80 }
+    const second = { requestKey: 'b', latencyMs: 6000, outputTokens: 120 }
+    replaceSessionTps(db, device, 'claude-code', 's1', file, [first, second, second])
+    replaceSessionTps(db, device, 'kimi', 'zero', file, [{ ...first, outputTokens: 0 }])
+    replaceSessionTps(db, device, 'claude-code', 'remote', '/tmp/remote.jsonl', [first])
+    replaceSessionTps(db, 'other-device', 'claude-code', 'other', file, [first])
+    const { status, body } = await getJson('/api/sessions?range=all')
+    expect(status).toBe(200)
+    expect(body.sessions).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sessionId: 's1', tps: 25, outputTokens: 900 }),
+      expect.objectContaining({ sessionId: 'zero', tps: 0 }),
+      expect.objectContaining({ sessionId: 'legacy', tps: null, outputTokens: 500 }),
+      expect.objectContaining({ sessionId: 'other', tps: null }),
+    ]))
+    expect((await getJson('/api/sessions/s1?tool=claude-code')).body.session.tps).toBe(25)
+    expect(body.sessions.some((row: { sessionId: string }) => row.sessionId === 'remote')).toBe(false)
+    expect((await getJson('/api/sessions/remote')).body.session.tps).toBeNull()
+  })
 
   describe('GET /api/sessions totals (#94)', () => {
     it('counts each record once however many tool calls it has', async () => {
