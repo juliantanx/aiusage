@@ -53,14 +53,22 @@ function isDashboardRunning(): { running: boolean; port: number } {
   return { running: pid !== null, port }
 }
 
-function openBrowser(url: string): void {
+// A missing opener (xdg-open on a headless box) is reported as an async 'error'
+// event on the child, which try/catch cannot see; unhandled, it crashes the menu.
+function launch(command: string, args: string[]): void {
+  const child = spawn(command, args, { detached: true, stdio: 'ignore' })
+  child.on('error', () => {})
+  child.unref()
+}
+
+export function openBrowser(url: string): void {
   try {
     if (process.platform === 'darwin') {
-      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref()
+      launch('open', [url])
     } else if (process.platform === 'win32') {
       execSync(`start "" "${url}"`, { stdio: 'ignore' })
     } else {
-      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref()
+      launch('xdg-open', [url])
     }
   } catch {
     // ignore
