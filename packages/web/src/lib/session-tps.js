@@ -12,6 +12,7 @@ export function formatSessionTps(value) {
  * @returns {'measured' | 'estimated' | null}
  */
 export function sessionTpsBasis(tool) {
+  if (typeof tool !== 'string') return null
   if (MEASURED_TPS_TOOLS.has(tool)) return 'measured'
   if (ESTIMATED_TPS_TOOLS.has(tool)) return 'estimated'
   return null
