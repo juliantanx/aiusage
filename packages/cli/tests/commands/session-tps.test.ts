@@ -1,7 +1,8 @@
 import { expect, it, vi } from 'vitest'
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
+import * as zlib from 'node:zlib'
 import Database from 'better-sqlite3'
 import { claudeRequestSamples } from '../../src/claude-tps.js'
 import { codexRequestSamples } from '../../src/codex-tps.js'
@@ -280,4 +281,89 @@ it('discovers DSH sessions whose native directory is a bare UUID', async () => {
     db.close()
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+const hasNativeZstd = typeof zlib.zstdCompressSync === 'function'
+  && typeof zlib.zstdDecompressSync === 'function'
+
+/** Two zstd frames whose boundary falls inside one JSONL line. */
+function dshZstdExport() {
+  const sessionId = '32345678-1234-4234-9234-123456789abc'
+  const event = (type: string, time: number, data: object) => ({ type, time, data })
+  const request = (turn: number, step: number, output: number, latency: number) => [
+    event('step/start', start + 100, { turn, step }),
+    event('assistant/message', start + 100 + latency, {
+      turn, step, usage: { outputTokens: output },
+      message: { id: `message-${turn}-${step}`, role: 'assistant',
+        source: { kind: 'model', provider: 'fixture', model: 'fixture-model' } },
+    }),
+  ]
+  const head = lines({ type: 'session', version: 4, id: sessionId },
+    ...request(1, 1, 30, 1000), ...request(1, 2, 30, 1000)).join('\n') + '\n'
+  const tail = lines(...request(2, 1, 30, 2000), ...request(2, 2, 30, 2000)).join('\n') + '\n'
+  const cut = Math.floor(tail.indexOf('\n') / 2)
+  return {
+    sessionId,
+    first: zlib.zstdCompressSync(Buffer.from(head + tail.slice(0, cut), 'utf8')),
+    second: zlib.zstdCompressSync(Buffer.from(tail.slice(cut), 'utf8')),
+  }
+}
+
+const dshUsage = (db: Database.Database) =>
+  db.prepare("SELECT COUNT(*) AS n, SUM(output_tokens) AS output FROM records WHERE tool = 'dsh'").get()
+
+async function withDshZstdExport(run: (context: {
+  db: Database.Database; device: string; file: string; sessionId: string; first: Buffer; second: Buffer
+}) => Promise<void>) {
+  const db = new Database(':memory:')
+  const device = 'synthetic-dsh-zstd'
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'aiusage-dsh-zstd-')))
+  const dshRoot = join(root, 'harness')
+  const { sessionId, first, second } = dshZstdExport()
+  const file = join(dshRoot, 'sessions', 'project', `session-${sessionId}`, 'session.v4.jsonl.zstd')
+  try {
+    initializeDatabase(db)
+    mkdirSync(AIUSAGE_DIR, { recursive: true })
+    writeFileSync(join(AIUSAGE_DIR, 'state.json'), JSON.stringify({ deviceInstanceId: device }))
+    vi.stubEnv('DSH_HOME', dshRoot)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start)
+    await runParse(db, 'dsh')
+    clock.mockReturnValue(start + 10_000)
+    mkdirSync(dirname(file), { recursive: true })
+    await run({ db, device, file, sessionId, first, second })
+  } finally {
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+    db.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+it.skipIf(!hasNativeZstd)('imports every frame of a multi-frame DSH zstd snapshot on the first run', async () => {
+  await withDshZstdExport(async ({ db, device, file, sessionId, first, second }) => {
+    writeFileSync(file, Buffer.concat([first, second]))
+    const result = await runParse(db, 'dsh')
+    expect(result.warnings).toEqual([])
+    expect(result.parsedCount).toBe(4)
+    expect(dshUsage(db)).toEqual({ n: 4, output: 120 })
+    expect(sessionTps(db, device, 'dsh', sessionId, true)).toBe(20)
+  })
+})
+
+it.skipIf(!hasNativeZstd)('appends a later DSH zstd frame and recomputes usage and TPS idempotently', async () => {
+  await withDshZstdExport(async ({ db, device, file, sessionId, first, second }) => {
+    writeFileSync(file, first)
+    expect((await runParse(db, 'dsh')).parsedCount).toBe(2)
+    expect(dshUsage(db)).toEqual({ n: 2, output: 60 })
+    expect(sessionTps(db, device, 'dsh', sessionId, true)).toBe(30)
+
+    appendFileSync(file, second)
+    expect((await runParse(db, 'dsh')).parsedCount).toBe(2)
+    expect(dshUsage(db)).toEqual({ n: 4, output: 120 })
+    expect(sessionTps(db, device, 'dsh', sessionId, true)).toBe(20)
+
+    expect((await runParse(db, 'dsh')).parsedCount).toBe(0)
+    expect(dshUsage(db)).toEqual({ n: 4, output: 120 })
+    expect(sessionTps(db, device, 'dsh', sessionId, true)).toBe(20)
+  })
 })

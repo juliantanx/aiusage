@@ -10,6 +10,9 @@ import { dshSessionRoot, findDshSessionFiles } from '../dsh-discovery.js'
 import { replaceSessionTps, type AgentRequestSample } from '../session-tps.js'
 import type { WatermarkManager } from '../watermark.js'
 import { parseDshV4Payload } from './parse-dsh.js'
+import { decompressZstdFrames } from './zstd-frames.js'
+
+const MAX_DECODED_BYTES = 128 * 1024 * 1024
 
 type Owner = { device: string; deviceInstanceId: string; platform?: string }
 
@@ -51,7 +54,7 @@ export function importDsh(db: Database.Database, wm: WatermarkManager, cutoff: n
           warnings.add('DSH compressed sessions require a Node runtime with zstd support.')
           continue
         }
-        bytes = zlib.zstdDecompressSync(bytes, { maxOutputLength: 128 * 1024 * 1024 })
+        bytes = decompressZstdFrames(bytes, MAX_DECODED_BYTES)
       }
       const requests = parseDshV4Payload(bytes.toString('utf8'), { cutoffMs: cutoff, sessionDirectoryName: basename(dirname(file)) })
       if (requests.some(request => request.completedAtMs > Date.now())) continue
