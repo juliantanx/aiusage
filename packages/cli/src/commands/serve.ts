@@ -23,6 +23,7 @@ import type Database from 'better-sqlite3'
 export interface ServeOptions {
   port: number
   host?: string
+  hermesTpsPath?: string
   db: Database.Database
 }
 
@@ -109,6 +110,7 @@ export function serve(options: ServeOptions): void {
 
   const apiServer = createApiServer(options.db, {
     currentDeviceInstanceId: getState(AIUSAGE_DIR)?.deviceInstanceId,
+    hermesTpsPath: options.hermesTpsPath ?? config?.hermesTpsPath,
     onRefresh: () => runParse(options.db),
     onSyncStart: () => syncRuntime.start(),
     getSyncStatus: () => syncRuntime.getStatus(),

@@ -399,9 +399,10 @@ program
   .description('Start web dashboard')
   .option('-p, --port <port>', 'Port number', '3847')
   .option('--host <host>', 'Bind address (non-loopback requires AIUSAGE_DASHBOARD_PASSWORD)', '127.0.0.1')
+  .option('--hermes-tps-path <path>', 'Read local Hermes API measurements from NDJSON')
   .action((options) => {
     const db = createDatabase(DB_PATH)
-    serve({ port: parseInt(options.port), host: options.host, db })
+    serve({ port: parseInt(options.port), host: options.host, hermesTpsPath: options.hermesTpsPath, db })
   })
 
 // init command

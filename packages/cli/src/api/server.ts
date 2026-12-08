@@ -11,6 +11,7 @@ import { JsonFileError } from '../json-file.js'
 import { GitHubAuthError } from '../github/errors.js'
 import { deleteGitHubCredentials, saveGitHubCredentials } from '../github/credentials.js'
 import { browserProtocol, isTrustedApiRequest } from './trust.js'
+import { readHermesTps } from './hermes-tps.js'
 import { credentialStatus, publicSyncConfig, setSyncCredentials } from './credential-settings.js'
 import { createGitHubDeviceSessions } from '../github/device-sessions.js'
 import { safeGitHubError, validateRepo } from '../github/auth.js'
@@ -371,6 +372,7 @@ async function proxyCloudSyncStatus(res: http.ServerResponse): Promise<void> {
 
 export interface ApiServerOptions {
   currentDeviceInstanceId?: string
+  hermesTpsPath?: string
   onRefresh?: () => Promise<{ parsedCount: number; toolCallCount: number; errors: string[] }>
   onSyncStart?: () => SyncStartResult
   getSyncStatus?: () => SyncStatusSnapshot | null
@@ -1317,7 +1319,7 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
         // a record once per tool call. Tool calls are then counted for the page's sessions only.
         const recordFilter = `${dr.where} ${df.localOnly ? LOCAL_ONLY_FILTER : ''} ${tf.where}`
         const sessions = db.prepare(`
-          SELECT s.sessionId, s.tool, s.model, s.ts, s.duration,
+          SELECT s.sessionId, s.tool, s.model, s.ts, s.duration, s.localHermes,
                  s.inputTokens, s.outputTokens, s.cacheReadTokens, s.cacheWriteTokens, s.cost,
                  (
                    SELECT COUNT(*)
@@ -1329,6 +1331,7 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
             SELECT r.session_id AS sessionId,
                    r.tool,
                    r.model,
+                   COUNT(CASE WHEN r.tool = 'hermes' AND r.${LOCAL_RECORDS_WHERE} THEN 1 END) = COUNT(*) AS localHermes,
                    MIN(r.ts) AS ts,
                    MAX(r.ts) - MIN(r.ts) AS duration,
                    SUM(r.input_tokens) AS inputTokens,
@@ -1345,8 +1348,14 @@ export function createApiServer(db: Database.Database, options?: ApiServerOption
           ORDER BY s.ts DESC, s.sessionId ASC
         `).all({ ...params, limit: pageSize, offset }) as any[]
 
+        const hermesTps = options?.hermesTpsPath && sessions.some(session => session.localHermes)
+          ? await readHermesTps(options.hermesTpsPath)
+          : undefined
+
         json(res, {
-          sessions,
+          sessions: sessions.map(({ localHermes, ...session }) => session.tool === 'hermes'
+            ? { ...session, hermesTps: localHermes ? hermesTps?.get(session.sessionId) ?? null : null }
+            : session),
           total: totalRow.total,
           page,
           pageSize,
