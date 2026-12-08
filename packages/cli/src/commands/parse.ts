@@ -25,6 +25,11 @@ import { runParseKiro } from './parse-kiro.js'
 import { runParseZcode } from './parse-zcode.js'
 import { runParseTrae } from './parse-trae.js'
 import { runParseCodeBuddy } from './parse-codebuddy.js'
+import { claudeRequestSamples } from '../claude-tps.js'
+import { codexRequestSamples } from '../codex-tps.js'
+import { kimiRequestSamples } from '../kimi-tps.js'
+import { replaceSessionTps, startSessionTps } from '../session-tps.js'
+import { importDsh } from './import-dsh.js'
 import { runParseAntigravity } from './parse-antigravity.js'
 import { cursorTranscriptComposerId, deleteCursorTranscriptEstimates, deleteLocalRecords, hasCursorDatabaseRecord, kiroLogLineId, prefixFingerprint, repairImporterDuplicates, replaceKiroLogLines, replaceSourceRecords, replaceSourceSnapshot } from './importer-duplicates.js'
 import type { ProgressInfo } from '../progress.js'
@@ -633,6 +638,8 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
   // CodeBuddy IDE importers used to add on every change of a source.
   repairImporterDuplicates(db, wm)
 
+  const tpsCutoffMs = deviceInstanceId === 'unknown' ? undefined
+    : startSessionTps(db, deviceInstanceId, Date.now())
   const toolPaths = discoverLogFiles()
   const aggregator = new Aggregator()
 
@@ -642,6 +649,12 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
   const warnings: string[] = []
 
   const onProgress = options?.onProgress ?? (() => {})
+
+  if (tpsCutoffMs !== undefined && (!filterTool || filterTool === 'dsh')) {
+    const result = importDsh(db, wm, tpsCutoffMs, { device, deviceInstanceId, platform: devicePlatform })
+    parsedCount += result.parsedCount
+    warnings.push(...result.warnings)
+  }
 
   for (const { tool, paths } of toolPaths) {
     if (filterTool && tool !== filterTool) continue
@@ -675,10 +688,17 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
               platform: devicePlatform,
               now: Date.now(),
               fallbackTs: stat.mtimeMs,
+              tpsCutoffMs,
               startIndex: entry && stat.size >= entry.size ? offset : 0,
               exchangeRate,
             })
-            insertParsedBatch(db, result.records)
+            db.transaction(() => {
+              insertParsedBatch(db, result.records)
+              if (tpsCutoffMs !== undefined && result.tpsSamples) {
+                replaceSessionTps(db, deviceInstanceId, tool, basename(filePath).replace(/\.db$/i, ''),
+                  filePath, result.tpsSamples)
+              }
+            })()
             parsedCount += result.records.length
             errors.push(...result.errors.map((error) => `${filePath}: ${error}`))
             wm.setEntry(tool, filePath, {
@@ -704,7 +724,10 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
         // is a replacement whatever its time says (a restored copy keeps it).
         const kiroLogChanged = tool === 'kiro' && filePath.endsWith('.jsonl') && !!entry
           && (entry.mtime !== stat.mtimeMs || stat.size < entry.size)
-        const skipUnchangedFile = !(tool === 'kelivo' && isKelivoDatabaseFile(filePath)) && !kiroLogChanged
+        const tpsJsonl = tpsCutoffMs !== undefined && (tool === 'claude-code' || tool === 'codex' || tool === 'kimi')
+        const refreshTps = tpsJsonl && entry !== null
+          && (stat.size !== entry.size || stat.mtimeMs !== entry.mtime)
+        const skipUnchangedFile = !(tool === 'kelivo' && isKelivoDatabaseFile(filePath)) && !kiroLogChanged && !refreshTps
         if (skipUnchangedFile && offset >= stat.size) {
           onProgress({ phase: 'Parsing logs', tool, current: toolIndex, total: toolTotal, records: parsedCount, toolCalls: toolCallCount })
           continue // No new data
@@ -955,6 +978,10 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
         const tail = stateless ? readStatelessLogTail(filePath, offset, stat.size) : null
         const content = tail?.content ?? readFileSync(filePath, 'utf-8')
         const lines = content.split('\n')
+        const kimiAgent = tool === 'kimi' ? /[/\\]agents[/\\]([^/\\]+)[/\\]wire\.jsonl$/.exec(filePath)?.[1] : undefined
+        const tpsLines = tpsJsonl && (tool !== 'kimi' || kimiAgent)
+          ? (tail ? readFileSync(filePath, 'utf-8') : content).split('\n').slice(0, -1)
+          : undefined
         let byteOffset = tail ? offset : 0
 
         // Codex and other formats may carry cwd in their session header.
@@ -1110,6 +1137,13 @@ export async function runParse(db: Database.Database, filterTool?: string, optio
             }
             if (tc.recordId) deleteAdoptedToolCall(db, tc, recordIds.copyOf(tc.recordId), filePath, lineOffset)
             insertToolCall(db, tc)
+          }
+
+          if (tpsLines && tpsCutoffMs !== undefined && sessionId !== 'unknown') {
+            const samples = tool === 'claude-code' ? claudeRequestSamples(tpsLines, tpsCutoffMs, sessionId)
+              : tool === 'codex' ? codexRequestSamples(tpsLines, filePath, tpsCutoffMs)
+              : kimiAgent ? kimiRequestSamples(tpsLines, kimiAgent, tpsCutoffMs) : []
+            replaceSessionTps(db, deviceInstanceId, tool, sessionId, filePath, samples)
           }
 
           if (discardedOffsets.size > 0) {

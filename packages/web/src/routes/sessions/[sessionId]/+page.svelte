@@ -1,4 +1,5 @@
 <script>
+  import { formatSessionTps, sessionTpsTitle } from '$lib/session-tps.js'
   import { page } from '$app/stores'
   import { onMount } from 'svelte'
   import { formatCost, formatTokens } from '$lib/stores.js'
@@ -129,6 +130,7 @@
         <div class="id-path mono" title={session.cwd}>{session.cwd}</div>
       {/if}
       <div class="id-footer">
+        <span title={sessionTpsTitle(session.tps, session.tool, $t)}>TPS <span class="mono">{formatSessionTps(session.tps)}</span></span>
         <span class="id-session mono">{$t('sessions.detail.meta.sessionId')}: {session.sessionId}</span>
         <span class="id-duration mono">{formatDuration(session.duration)}</span>
       </div>

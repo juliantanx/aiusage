@@ -1,3 +1,4 @@
+import { qualifies, type AgentRequestSample } from '../session-tps.js'
 import { basename } from 'node:path'
 import type Database from 'better-sqlite3'
 import type { StatsRecord } from '@aiusage/core'
@@ -13,10 +14,12 @@ export interface AntigravityImportOptions {
   now: number
   fallbackTs: number
   startIndex: number
+  tpsCutoffMs?: number
   exchangeRate?: number
 }
 
 export interface AntigravityImportResult {
+  tpsSamples?: AgentRequestSample[]
   records: StatsRecord[]
   nextIndex: number
   errors: string[]
@@ -72,11 +75,13 @@ interface NamedModel {
 
 interface GenerationMetadata extends NamedModel {
   index: number
+  native?: { latencyMs: number; usage?: ModelUsage }
   stepIndices: number[]
   events: UsageEvent[]
 }
 
 interface StepMetadata extends NamedModel {
+  native?: { generation: number; started: number; usage?: ModelUsage }
   ts?: number
   events: UsageEvent[]
 }
@@ -519,6 +524,81 @@ function usageEvents(fields: ProtoField[], usageField: number, retryField: numbe
   return events.filter((event) => tokenBearing(event.usage))
 }
 
+// Native protobuf field layout from CC Switch v4.0.46 (MIT).
+function uniqueMessage(fields: ProtoField[], id: number): ProtoField[] | undefined {
+  const matching = fields.filter(field => field.number === id)
+  const value = matching[0]?.value
+  if (matching.length !== 1 || matching[0].wireType !== 2 || !Buffer.isBuffer(value)) return
+  try { return readFields(value) } catch { return }
+}
+
+function nativeScalar(fields: ProtoField[], id: number, fallback = NaN): number {
+  const matching = fields.filter(field => field.number === id)
+  if (!matching.length) return fallback
+  const { value, wireType } = matching[0]
+  return matching.length === 1 && wireType === 0 && typeof value === 'number'
+    && Number.isSafeInteger(value) && value >= 0 ? value : NaN
+}
+
+function nativeMs(fields: ProtoField[] | undefined): number {
+  if (!fields) return NaN
+  const seconds = nativeScalar(fields, 1, 0)
+  const nanos = nativeScalar(fields, 2, 0)
+  return nanos < 1_000_000_000 ? seconds * 1000 + nanos / 1_000_000 : NaN
+}
+
+function nativeUsage(fields: ProtoField[], id: number): ModelUsage | undefined {
+  const usage = uniqueMessage(fields, id)
+  if (!usage) return
+  const total = nativeScalar(usage, 3, 0)
+  const thinking = nativeScalar(usage, 9, 0)
+  const visible = nativeScalar(usage, 10, 0)
+  if (usage.some(field => field.number === 3 || field.number === 10)
+    && [total, thinking, visible].every(Number.isSafeInteger)) {
+    const parsed = parseModelUsage(usage)
+    return { ...parsed, outputTokens: parsed.totalOutputTokens }
+  }
+}
+
+function antigravitySamples(generations: GenerationMetadata[], steps: Map<number, StepMetadata>,
+  cutoff: number, now: number): AgentRequestSample[] {
+  const references = new Map<number, Array<NonNullable<StepMetadata['native']>>>()
+  for (const { native } of steps.values()) {
+    if (!native) continue
+    const matching = references.get(native.generation) ?? []
+    matching.push(native)
+    references.set(native.generation, matching)
+  }
+  const candidates = generations.flatMap(({ index, native }) => {
+    const matching = references.get(index)
+    if (!native || matching?.length !== 1) return []
+    const { latencyMs, usage: generationUsage } = native
+    const { started, usage: stepUsage } = matching[0]
+    const usage = generationUsage ?? stepUsage
+    if (!usage || !qualifies(usage.outputTokens, latencyMs) || !(started >= cutoff && started + latencyMs <= now)) return []
+    if (generationUsage && stepUsage && (generationUsage.outputTokens !== stepUsage.outputTokens
+      || !generationUsage.identities.some(identity => stepUsage.identities.includes(identity)))) return []
+    const identities = [...new Set([...usage.identities, ...(stepUsage?.identities ?? [])])].sort()
+    return [{
+      requestKey: identities[0] ?? `generation:${index}`,
+      outputTokens: usage.outputTokens, latencyMs, identities,
+    }]
+  })
+  // Only successful native measurements compete here. A retry ledger entry is
+  // not a sample and may reuse the successful response's ids; it neither
+  // supplies a value nor conflicts with the success it belongs to. Two
+  // successful records that carry the same identity are still ambiguous and
+  // both are dropped.
+  const usesByIdentity = new Map<string, number>()
+  for (const candidate of candidates) {
+    for (const identity of candidate.identities) {
+      usesByIdentity.set(identity, (usesByIdentity.get(identity) ?? 0) + 1)
+    }
+  }
+  return candidates.filter(candidate => candidate.identities.every(id => usesByIdentity.get(id) === 1))
+    .map(({ identities, ...sample }) => sample)
+}
+
 function parseGeneration(index: number, data: Buffer, tableExecutor?: string): GenerationMetadata {
   const metadata = readFields(data)
   const chatModel = firstMessage(metadata, 1)
@@ -528,6 +608,10 @@ function parseGeneration(index: number, data: Buffer, tableExecutor?: string): G
   const ts = generationTimestamp(chatModel)
   const generation: GenerationMetadata = {
     index,
+    native: uniqueMessage(metadata, 1) ? {
+      latencyMs: nativeMs(uniqueMessage(chatModel, 11)) + nativeMs(uniqueMessage(chatModel, 12)),
+      usage: nativeUsage(chatModel, 4),
+    } : undefined,
     modelId,
     ...resolveModel({
       modelId,
@@ -557,7 +641,13 @@ function parseStep(index: number, data: Buffer): StepMetadata {
   const modelId = (firstVarint(modelInfo, 1) || undefined) ?? placeholderModelId(slug) ?? placeholderModelId(label)
   const ts = timestampFromFields(firstMessage(metadata, 8))
     ?? timestampFromFields(firstMessage(metadata, 1))
+  const reference = uniqueMessage(metadata, 20)
   const step: StepMetadata = {
+    native: reference ? {
+      generation: nativeScalar(reference, 3, 0),
+      started: nativeMs(uniqueMessage(metadata, 1)),
+      usage: nativeUsage(metadata, 9),
+    } : undefined,
     ts,
     modelId,
     ...resolveModel({ modelId, slug, label }),
@@ -916,5 +1006,9 @@ export function runParseAntigravity(db: Database.Database, options: AntigravityI
     }
   })
 
-  return { records, nextIndex, errors }
+  return {
+    records, nextIndex, errors,
+    tpsSamples: options.tpsCutoffMs === undefined ? undefined
+      : antigravitySamples(generations, steps, options.tpsCutoffMs, now),
+  }
 }

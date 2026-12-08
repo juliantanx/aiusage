@@ -9,6 +9,10 @@ interface PendingToolCall {
   ts: number
 }
 
+export function codexLastTokenUsage(payload: any) {
+  return payload.last_token_usage ?? payload.info?.last_token_usage
+}
+
 export class CodexParser implements Parser {
   readonly tool: Tool = 'codex'
   private pendingToolCalls: PendingToolCall[] = []
@@ -56,7 +60,7 @@ export class CodexParser implements Parser {
     }
 
     // Process token_count — support both old format (payload.last_token_usage) and new format (payload.info.last_token_usage)
-    const usage = payload.last_token_usage ?? payload.info?.last_token_usage
+    const usage = codexLastTokenUsage(payload)
     if (!usage) {
       return null
     }

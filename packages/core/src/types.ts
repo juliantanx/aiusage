@@ -1,5 +1,6 @@
 export const TOOLS = [
   'claude-code',
+  'dsh',
   'codex',
   'codefuse',
   'openclaw',

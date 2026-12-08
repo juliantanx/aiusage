@@ -54,6 +54,7 @@ const CURRENT_CLAUDE_CODE_PARSER_VERSION = 2
 const CURRENT_OPENCODE_PARSER_VERSION = 1
 
 export interface WatermarkEntry {
+  dshTpsStamp?: string
   offset: number
   size: number
   mtime: number
@@ -175,6 +176,7 @@ function defaultFileData(): FileWatermarkData {
     'copilot': {},
     'gemini': {},
     'kimi': {},
+    'dsh': {},
     'codebuddy': {},
     'kiro': {},
     'grok': {},

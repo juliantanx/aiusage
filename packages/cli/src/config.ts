@@ -29,6 +29,7 @@ export interface SyncConfig {
 }
 
 export interface Config {
+  /** Optional local NDJSON of completed Hermes API measurements. */
   sync?: SyncConfig
   device?: string
   platform?: string                    // 'win32' | 'darwin' | 'linux'

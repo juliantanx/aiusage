@@ -1,4 +1,5 @@
 <script>
+  import { formatSessionTps, sessionTpsTitle } from '$lib/session-tps.js'
   import { dateRange, selectedDevice, selectedTool, formatTokens, formatCost, formatDateTime } from '$lib/stores.js'
   import { fetchSessions } from '$lib/api.js'
   import { createRequestTracker, resolvePage } from '$lib/sessions-paging.js'
@@ -105,6 +106,7 @@
           <th>{$t('sessions.toolCalls')}</th>
           <th>{$t('sessions.input')}</th>
           <th>{$t('sessions.output')}</th>
+          <th title={$t('sessions.tpsHint')}>TPS</th>
           <th>{$t('sessions.cost')}</th>
         </tr>
       </thead>
@@ -120,6 +122,7 @@
             <td class="mono">{session.toolCallCount ?? 0}</td>
             <td class="mono green">{formatTokens(session.inputTokens)}</td>
             <td class="mono blue">{formatTokens(session.outputTokens)}</td>
+            <td class="mono" title={sessionTpsTitle(session.tps, session.tool, $t)}>{formatSessionTps(session.tps)}</td>
             <td class="mono accent">{formatCost(session.cost)}</td>
           </tr>
         {/each}
