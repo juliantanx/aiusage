@@ -73,7 +73,7 @@ docker run -d \
 | `aiusage parse` | 解析本地 AI 工具日志 |
 | `aiusage serve` | 在 `3847` 端口启动本地仪表盘 |
 | `aiusage status` | 查看数据源和本地数据库状态 |
-| `aiusage export --range month` | 导出用量数据 |
+| `aiusage export --format csv --range month` | 导出用量数据（[仅导出各模型的 token 用量示例](docs/token-export.md)） |
 | `aiusage init` | 配置可选同步 |
 | `aiusage github login --repo OWNER/REPO` | 通过 GitHub App 连接 GitHub 同步 |
 | `aiusage sync` | 使用已配置的后端同步数据 |
