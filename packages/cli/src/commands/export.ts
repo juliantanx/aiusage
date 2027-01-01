@@ -7,6 +7,11 @@ export interface ExportOptions {
   endTs?: number
 }
 
+function csvField(value: unknown): string {
+  const text = String(value)
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text
+}
+
 export function exportData(db: Database.Database, format: 'csv' | 'json' | 'ndjson', options?: ExportOptions): string {
   const timeWhere = [
     typeof options?.startTs === 'number' ? 'ts >= @startTs' : '',
@@ -22,10 +27,11 @@ export function exportData(db: Database.Database, format: 'csv' | 'json' | 'ndjs
 
   if (format === 'csv') {
     const headers = 'timestamp,tool,model,provider,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,thinking_tokens,cost,cost_source,session_id,device,device_instance_id'
-    const rows = records.map(r => {
-      const ts = new Date(r.ts).toISOString()
-      return `${ts},${r.tool},${r.model},${r.provider},${r.input_tokens},${r.output_tokens},${r.cache_read_tokens},${r.cache_write_tokens},${r.thinking_tokens},${r.cost},${r.cost_source},${r.session_id},${r.device},${r.device_instance_id}`
-    })
+    const rows = records.map(r => [
+      new Date(r.ts).toISOString(), r.tool, r.model, r.provider,
+      r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_write_tokens,
+      r.thinking_tokens, r.cost, r.cost_source, r.session_id, r.device, r.device_instance_id,
+    ].map(csvField).join(','))
     return [headers, ...rows].join('\n')
   }
 
